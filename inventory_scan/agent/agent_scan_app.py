@@ -19,23 +19,26 @@
 
 实机测量基准：1920x1080 客户区（框架标准分辨率）。
 """
-import time
 from typing import TYPE_CHECKING, Optional
 
 import cv2
 import numpy as np
 from cv2.typing import MatLike
-
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.base.operation.operation_round_result import OperationRoundResult
 from one_dragon.utils import cv2_utils
 from one_dragon.utils.log_utils import log
-from ..parser.agent_parser import AgentParser
-from ..zzz_compat import factory_record_kwargs
-from zzz_od.application.zzz_application import ZApplication
 from zzz_od.context.zzz_context import ZContext
+from zzz_od.operation.zzz_operation import ZOperation
+
+from ..parser.agent_parser import AgentParser
+from ..plugin_workspace import (
+    AGENT_GUIDE_SCREEN_NAME,
+    is_stop_requested,
+    sleep_interruptible,
+)
 
 if TYPE_CHECKING:
     from ..ocr_worker import OcrWorker
@@ -45,13 +48,7 @@ if TYPE_CHECKING:
 # ---- 代理人攻略页网格参数（1920x1080 实机测量）----
 COL_LEFT = (181, 338, 493)            # 三列卡片的左边界
 COL_WIDTH = 155                       # 单列宽度
-GRID_BOX = Rect(180, 40, 660, 1080)   # 左侧网格整体（行投影 + 稳定性比对）
-TOP_MARK_BOX = Rect(180, 85, 660, 400)    # 列表顶部才有的「独家频段 / 已拥有」标签区
-UP_MARK_BOX = Rect(180, 85, 660, 190)     # 「独家频段」UP 池标签（在已拥有标签上方）
 FALLBACK_ROW_Y = 146                  # 行检测失败时的兜底首行中心
-NAME_BOX = Rect(720, 180, 1030, 260)  # 右上角 AGENT INFO 角色名区域
-OWNED_BOX = Rect(1378, 268, 1502, 322)  # 已获得时显示「特训方案」，未获得显示 EMPTY
-GUIDE_TAB_BOX = Rect(1204, 18, 1472, 78)  # 攻略页右上「角色攻略」页签；详情页同一位置是角色名（英文字母）
 LEVEL_DY = (46, 88)                   # 等级数字纵向范围（相对首行中心）
 LEVEL_DX = (7, 62)                    # 等级数字横向偏移（相对列左边界）
 SCROLL_POS = Point(416, 700)          # 滚动时鼠标停留位置（网格中央）
@@ -63,17 +60,14 @@ MAX_ROWS = 80                         # 行数保险上限
 MAX_EMPTY_ROWS = 3                    # 连续多少行没有新角色就认为已到未获得区
 
 
-class AgentScanApp(ZApplication):
+class AgentScanApp(ZOperation):
 
     def __init__(self, ctx: ZContext, screenshot_cache: Optional["ScreenshotCache"] = None,
                  ocr_worker: Optional["OcrWorker"] = None):
-        ZApplication.__init__(
+        ZOperation.__init__(
             self,
             ctx=ctx,
-            app_id='agent_scan',
             op_name='角色扫描',
-            # 子应用没有独立工厂注册，不能走工厂取运行记录（否则抛「应用未注册」）
-            **factory_record_kwargs(),
         )
         self.screenshot_cache = screenshot_cache
         self.ocr_worker = ocr_worker
@@ -90,6 +84,8 @@ class AgentScanApp(ZApplication):
         ctrl = self.ctx.controller
 
         located = self._goto_list_top()
+        if is_stop_requested(self.ctx):
+            return self.round_fail('人工结束')
         if located is None:
             return self.round_fail('无法定位代理人列表')
         row_y, up_row_y = located
@@ -103,7 +99,11 @@ class AgentScanApp(ZApplication):
         row_count = 0
 
         for row in range(MAX_ROWS):
+            if is_stop_requested(self.ctx):
+                return self.round_fail('人工结束')
             row_new, row_unowned = self._scan_row(self._row_y, seen, unknown, tag=f'第{row}行')
+            if is_stop_requested(self.ctx):
+                return self.round_fail('人工结束')
             unowned += row_unowned
             row_count += 1
 
@@ -116,7 +116,8 @@ class AgentScanApp(ZApplication):
                 empty_rows = 0
 
             ctrl.scroll(1, SCROLL_POS)
-            time.sleep(self.scroll_wait)
+            if not sleep_interruptible(self.ctx, self.scroll_wait):
+                return self.round_fail('人工结束')
 
         # UP 池首行最后再扫：它在滚动时固定不动，混进主循环会被反复读同一批。
         # 放最后是为了让「已拥有」区先占位——UP 卡片上那个数字是保底次数不是等级，
@@ -131,7 +132,7 @@ class AgentScanApp(ZApplication):
         return self.round_success('扫描完成')
 
     def _scan_row(self, row_y: int, seen: set[str], unknown: list[str], tag: str,
-                  level_fallback: Optional[int] = None) -> tuple[int, int]:
+                  level_fallback: int | None = None) -> tuple[int, int]:
         """点选一行的三列，返回 (新增角色数, 未获得数)。
 
         level_fallback 非空时不再 OCR 等级，直接用该值（UP 卡片的数字不是等级）。
@@ -141,9 +142,12 @@ class AgentScanApp(ZApplication):
         un_owned = 0
 
         for col_idx, left in enumerate(COL_LEFT):
+            if is_stop_requested(self.ctx):
+                break
             center = Point(left + COL_WIDTH // 2, row_y)
             ctrl.click(center)
-            time.sleep(self.click_wait)
+            if not sleep_interruptible(self.ctx, self.click_wait):
+                break
 
             ok, screen = ctrl.screenshot()
             if not ok or screen is None:
@@ -180,14 +184,18 @@ class AgentScanApp(ZApplication):
 
     # ==================== 滚动与定位 ====================
 
-    def _goto_list_top(self) -> Optional[tuple[int, Optional[int]]]:
+    def _goto_list_top(self) -> tuple[int, int | None] | None:
         """滚到列表顶部，返回 (已拥有区首行中心 y, UP 行中心 y 或 None)。
 
         scroll 的正负方向实测与文档说明相反（负数才是向上），且不同基座实现
         可能不一致，所以两个方向都试，用「顶部才有的独家频段/已拥有标签」判定。
         """
         for direction in (-SCROLL_STEP, SCROLL_STEP):
+            if is_stop_requested(self.ctx):
+                return None
             self._scroll_until_stable(direction)
+            if is_stop_requested(self.ctx):
+                return None
             ok, screen = self.ctx.controller.screenshot()
             if not ok or screen is None:
                 continue
@@ -207,6 +215,9 @@ class AgentScanApp(ZApplication):
             return owned_row_y, up_row_y
         return None
 
+    def _area_rect(self, area_name: str) -> Rect:
+        return self.ctx.screen_loader.get_area(AGENT_GUIDE_SCREEN_NAME, area_name).rect
+
     def is_guide_page(self, screen: MatLike) -> bool:
         """当前是否停在代理人攻略页。
 
@@ -215,7 +226,7 @@ class AgentScanApp(ZApplication):
         """
         if screen is None:
             return False
-        img = cv2_utils.crop_image_only(screen, GUIDE_TAB_BOX)
+        img = cv2_utils.crop_image_only(screen, self._area_rect('攻略-页签'))
         try:
             ocr_result = self.ctx.ocr.run_ocr(img)
         except Exception:  # noqa: BLE001
@@ -226,7 +237,7 @@ class AgentScanApp(ZApplication):
 
     def _has_top_marker(self, screen: MatLike) -> bool:
         """列表顶部才会出现「独家频段 / 已拥有」区块。"""
-        img = cv2_utils.crop_image_only(screen, TOP_MARK_BOX)
+        img = cv2_utils.crop_image_only(screen, self._area_rect('攻略-顶部标签区'))
         try:
             ocr_result = self.ctx.ocr.run_ocr(img)
         except Exception:  # noqa: BLE001
@@ -237,7 +248,7 @@ class AgentScanApp(ZApplication):
 
     def _has_up_block(self, screen: MatLike) -> bool:
         """顶部是否还有「独家频段」UP 池区块。"""
-        img = cv2_utils.crop_image_only(screen, UP_MARK_BOX)
+        img = cv2_utils.crop_image_only(screen, self._area_rect('攻略-独家频段标签'))
         try:
             ocr_result = self.ctx.ocr.run_ocr(img)
         except Exception:  # noqa: BLE001
@@ -248,10 +259,13 @@ class AgentScanApp(ZApplication):
 
     def _scroll_until_stable(self, clicks: int) -> None:
         """朝一个方向滚到边界（连续两帧网格一致即认为到底/到顶）。"""
-        prev: Optional[MatLike] = None
+        prev: MatLike | None = None
         for _ in range(SCROLL_MAX_ROUNDS):
+            if is_stop_requested(self.ctx):
+                return
             self.ctx.controller.scroll(clicks, SCROLL_POS)
-            time.sleep(SCROLL_SETTLE)
+            if not sleep_interruptible(self.ctx, SCROLL_SETTLE):
+                return
             ok, cur = self.ctx.controller.screenshot()
             if not ok or cur is None:
                 continue
@@ -259,12 +273,12 @@ class AgentScanApp(ZApplication):
                 return
             prev = cur
 
-    @staticmethod
-    def _grid_similar(a: MatLike, b: MatLike) -> bool:
+    def _grid_similar(self, a: MatLike, b: MatLike) -> bool:
         """比较两帧网格区域是否几乎一致（判断滚动是否已到边界）。"""
         try:
-            ca = cv2_utils.crop_image_only(a, GRID_BOX)
-            cb = cv2_utils.crop_image_only(b, GRID_BOX)
+            grid_rect = self._area_rect('攻略-网格区')
+            ca = cv2_utils.crop_image_only(a, grid_rect)
+            cb = cv2_utils.crop_image_only(b, grid_rect)
             if ca.shape != cb.shape:
                 return False
             diff = np.abs(ca.astype(np.int16) - cb.astype(np.int16)).mean()
@@ -272,11 +286,11 @@ class AgentScanApp(ZApplication):
         except Exception:  # noqa: BLE001
             return False
 
-    @staticmethod
-    def _detect_row_centers(screen: MatLike) -> list[int]:
+    def _detect_row_centers(self, screen: MatLike) -> list[int]:
         """在网格区域做纵向投影，返回可见卡片行的中心 y（自上而下）。"""
         try:
-            region = cv2_utils.crop_image_only(screen, GRID_BOX)
+            grid_rect = self._area_rect('攻略-网格区')
+            region = cv2_utils.crop_image_only(screen, grid_rect)
             gray = cv2.cvtColor(region, cv2.COLOR_RGB2GRAY).astype(np.float32)
             prof = gray.mean(axis=1)
 
@@ -292,7 +306,7 @@ class AgentScanApp(ZApplication):
                         start = None
             if start is not None and len(prof) - start >= 100:
                 rows.append((start, len(prof)))
-            return [int((top + bottom) / 2) + GRID_BOX.y1 for top, bottom in rows]
+            return [int((top + bottom) / 2) + grid_rect.y1 for top, bottom in rows]
         except Exception:  # noqa: BLE001
             log.warning('[角色扫描] 行位置检测失败', exc_info=True)
             return []
@@ -301,7 +315,7 @@ class AgentScanApp(ZApplication):
 
     def _is_owned(self, screen: MatLike) -> bool:
         """右侧「特训方案」位置有文字即已获得；未获得时该处是 EMPTY。"""
-        img = cv2_utils.crop_image_only(screen, OWNED_BOX)
+        img = cv2_utils.crop_image_only(screen, self._area_rect('攻略-特训方案'))
         try:
             ocr_result = self.ctx.ocr.run_ocr(img)
         except Exception as e:  # noqa: BLE001
@@ -311,9 +325,9 @@ class AgentScanApp(ZApplication):
             return False
         return any('特训' in text for text in ocr_result)
 
-    def _read_name(self, screen: MatLike) -> Optional[str]:
+    def _read_name(self, screen: MatLike) -> str | None:
         """裁剪右上角名字区域并 OCR，返回最长的中文串。"""
-        img = cv2_utils.crop_image_only(screen, NAME_BOX)
+        img = cv2_utils.crop_image_only(screen, self._area_rect('攻略-角色名'))
         try:
             ocr_result = self.ctx.ocr.run_ocr(img)
         except Exception as e:  # noqa: BLE001

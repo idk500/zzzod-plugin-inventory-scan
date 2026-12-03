@@ -1,13 +1,14 @@
 from one_dragon.base.operation.application.application_config import ApplicationConfig
-from . import inventory_scan_const
+
+from . import const
 
 
 class InventoryScanConfig(ApplicationConfig):
 
-    def __init__(self, instance_idx: int, group_id: str):
+    def __init__(self, instance_idx: int, group_id: str) -> None:
         ApplicationConfig.__init__(
             self,
-            app_id=inventory_scan_const.APP_ID,
+            app_id=const.APP_ID,
             instance_idx=instance_idx,
             group_id=group_id,
         )
@@ -41,7 +42,7 @@ class InventoryScanConfig(ApplicationConfig):
 
     @property
     def auto_open_optimizer(self) -> bool:
-        """导出成功后自动打开在线分析器网页，并弹出输出文件夹选中导出的 json（把文件拖进网页即可导入）"""
+        """导出成功后自动打开在线分析器网页，并弹出输出文件夹选中导出的 json"""
         return self.get('auto_open_optimizer', True)
 
     @auto_open_optimizer.setter

@@ -1,15 +1,16 @@
 from typing import TYPE_CHECKING, Optional
 
 from cv2.typing import MatLike
-
 from one_dragon.utils import cv2_utils
 from one_dragon.utils.log_utils import log
+from zzz_od.context.zzz_context import ZContext
+
 from ..drive_disk.drive_disk_scan_app import (
     DriveDiskScanApp,
 )
 from ..parser.wengine_parser import WengineParser
+from ..plugin_workspace import STORAGE_SCREEN_NAME
 from ..screenshot_cache import ScreenshotCache
-from zzz_od.context.zzz_context import ZContext
 
 if TYPE_CHECKING:
     from ..ocr_worker import OcrWorker
@@ -17,10 +18,11 @@ if TYPE_CHECKING:
 
 class WengineScanApp(DriveDiskScanApp):
 
-    def __init__(self, ctx: ZContext, screenshot_cache: Optional[ScreenshotCache] = None,
+    def __init__(self, ctx: ZContext, screenshot_cache: ScreenshotCache | None = None,
                  ocr_worker: Optional["OcrWorker"] = None):
         super().__init__(ctx, screenshot_cache=screenshot_cache, ocr_worker=ocr_worker)
-        self.app_id = 'wengine_scan'
+        self.scan_tag = 'wengine_scan'
+        self.cache_type = 'wengine'
         self.op_name = '音擎扫描'
         self.parser = WengineParser()
 
@@ -30,18 +32,18 @@ class WengineScanApp(DriveDiskScanApp):
             return
 
         try:
-            storage_area = self.ctx.screen_loader.get_area('仓库-驱动仓库', '驱动盘属性')
+            storage_area = self.ctx.screen_loader.get_area(
+                STORAGE_SCREEN_NAME, '驱动盘属性'
+            )
             cropped = cv2_utils.crop_image_only(screenshot, storage_area.rect)
 
-            # 保存到音擎缓存（调试模式下会同时保存到文件）
-                        # 按内容去重保存 翻页重叠或误点产生的相同详情只入库一次
+            # 按内容去重并落盘（WebP），同时提交给后台 OCR 线程并行解析
             index, dup = self.screenshot_cache.save_unique('wengine', cropped)
             self.screenshot_index = index + 1
             if dup:
                 return
-
-            # 提交OCR任务（异步处理）
             if self.ocr_worker is not None:
-                self.ocr_worker.submit('wengine', cropped, self.parser)
-        except Exception as e:
+                saved_path = self.screenshot_cache.get_saved_path('wengine', index)
+                self.ocr_worker.submit('wengine', saved_path or cropped, self.parser)
+        except Exception as e:  # noqa: BLE001
             log.error(f"保存截图失败({row+1},{col+1}): {e}")

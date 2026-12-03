@@ -6,39 +6,75 @@ from typing import TYPE_CHECKING, Optional
 import cv2
 import numpy as np
 from cv2.typing import MatLike
-
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.base.operation.operation_round_result import OperationRoundResult
-from one_dragon.utils import cv2_utils, os_utils
+from one_dragon.utils import cv2_utils
 from one_dragon.utils.log_utils import log
-from ..drive_disk import drive_disk_scan_const
+from zzz_od.context.zzz_context import ZContext
+from zzz_od.operation.zzz_operation import ZOperation
+
 from ..parser.drive_disk_parser import DriveDiskParser
+from ..plugin_workspace import (
+    STORAGE_SCREEN_NAME,
+    is_stop_requested,
+    run_plugin_pipeline,
+    screenshots_dir,
+    sleep_interruptible,
+)
 from ..repo_total import ocr_repo_total
 from ..screenshot_cache import ScreenshotCache
-from ..zzz_compat import factory_record_kwargs
-from zzz_od.application.zzz_application import ZApplication
-from zzz_od.context.zzz_context import ZContext
 
 if TYPE_CHECKING:
     from ..ocr_worker import OcrWorker
 
+# 扫描前识别自检：正常一页仓库远多于此数，低于它就说明画面识别出了问题（HDR/滤镜/分辨率/语言）
+GRID_PRECHECK_MIN_COUNT = 8
+# 翻页位移校验的帧差阈值（灰度缩略图平均绝对差）
+SCROLL_MOVE_MIN_DIFF = 8.0
 
-class DriveDiskScanApp(ZApplication):
+# 网格几何默认参数（1920x1080 实测：9 列、列距 135、行距 174、首格中心 (167, 319)）
+GRID_COLS_FALLBACK = 9
+GRID_ROWS_FALLBACK = 4
+GRID_DX_FALLBACK = 135.0
+GRID_DY_FALLBACK = 174.0
+GRID_ORIGIN_FALLBACK = (167.0, 319.0)
+
+# 拟合至少需要这么多检测点，少于此数用上一次成功的网格或默认几何
+GRID_FIT_MIN_POINTS = 4
+# 拟合出的间距必须落在此区间，否则判定检测乱掉、退回默认几何
+GRID_DX_RANGE = (110.0, 170.0)
+GRID_DY_RANGE = (145.0, 215.0)
+# 检测点聚类容差（按默认间距的比例算）
+GRID_CLUSTER_TOL_RATIO = 0.35
+
+# 空格判定：格子中心正方形内「有内容的像素」占比低于此值视为空槽，直接跳过不点击
+CELL_PATCH_HALF = 45
+CELL_EMPTY_CONTENT_RATIO = 0.12
+# 内容像素判据：亮度高于此值且不是选中态的青色
+CELL_CONTENT_MIN_V = 85
+
+# 点击生效校验：右侧详情区灰度缩略图平均绝对差超过此值才算「真的选中了新格子」
+DETAIL_CHANGE_MIN_DIFF = 2.0
+DETAIL_SIG_SIZE = 96
+DETAIL_WAIT_ROUNDS = 6
+DETAIL_WAIT_INTERVAL = 0.12
+
+
+class DriveDiskScanApp(ZOperation):
 
     def __init__(self, ctx: ZContext, screenshot_cache: Optional[ScreenshotCache] = None,
                  ocr_worker: Optional["OcrWorker"] = None):
-        ZApplication.__init__(
+        ZOperation.__init__(
             self,
             ctx=ctx,
-            app_id=drive_disk_scan_const.APP_ID,
-            op_name=drive_disk_scan_const.APP_NAME,
+            op_name='驱动盘自动扫描',
             node_max_retry_times=100000,
-            # 子应用没有独立工厂注册，不能走工厂取运行记录（否则抛「应用未注册」）
-            **factory_record_kwargs(),
         )
+        self.scan_tag: str = 'drive_disk_scan'
+        self.cache_type: str = 'drive_disk'
 
         # 当前位置（行，列）从(0,0)开始，对应界面上的(1,1)
         self.current_row_idx: int = 0
@@ -87,7 +123,7 @@ class DriveDiskScanApp(ZApplication):
 
     def _prepare_screenshots_dir(self):
         """准备截图临时文件夹"""
-        base_dir = os_utils.get_path_under_work_dir('.debug', 'inventory_screenshots')
+        base_dir = str(screenshots_dir(self.ctx))
 
         # 如果文件夹存在，清空
         if os.path.exists(base_dir):
@@ -97,56 +133,48 @@ class DriveDiskScanApp(ZApplication):
         self.screenshots_dir = base_dir
         log.debug(f"截图文件夹已准备: {self.screenshots_dir}")
 
-    def _stable_screenshot(self, max_rounds: int = 5, interval: float = 0.25) -> MatLike:
-        """等待画面稳定(连续两帧降采样灰度一致)后返回最新截图
-
-        详情面板打开/切换有动画 中途截帧是漏扫与重复噪声的共同根因。
-        超过 max_rounds 仍不稳定则按最后一帧返回(尽力而为 不阻塞流程)。
-        """
-        import cv2
-        import numpy as np
-
+    def _stable_screenshot(self, max_rounds: int = 3, interval: float = 0.12) -> MatLike:
+        """等待画面稳定(连续两帧降采样灰度一致)后返回最新截图"""
         screen = self.screenshot()
         prev_gray: Optional[np.ndarray] = None
         for _ in range(max_rounds):
+            if is_stop_requested(self.ctx):
+                break
             small = cv2.resize(screen, (240, 135))
             gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
             if prev_gray is not None and float(np.abs(gray.astype(int) - prev_gray.astype(int)).mean()) < 0.5:
                 break
             prev_gray = gray
-            time.sleep(interval)
+            if not sleep_interruptible(self.ctx, interval):
+                break
             screen = self.screenshot()
         return screen
 
     def _save_screenshot(self, row: int, col: int, screenshot: MatLike):
-        """保存截图到缓存并提交OCR任务"""
+        """裁剪右侧详情面板并去重落盘（WebP），同时提交给后台 OCR 线程并行解析。"""
         if self.screenshot_cache is None:
             return
 
-        # 裁剪驱动盘仓库区域
         try:
-            storage_area = self.ctx.screen_loader.get_area('仓库-驱动仓库', '驱动盘属性')
+            storage_area = self.ctx.screen_loader.get_area(
+                STORAGE_SCREEN_NAME, '驱动盘属性'
+            )
             cropped = cv2_utils.crop_image_only(screenshot, storage_area.rect)
-
-            # 保存到驱动盘缓存（调试模式下会同时保存到文件）
-                        # 按内容去重保存 翻页重叠或误点产生的相同详情只入库一次
             index, dup = self.screenshot_cache.save_unique('drive_disk', cropped)
             self.screenshot_index = index + 1
             if dup:
                 return
-
-            # 提交OCR任务（异步处理）
             if self.ocr_worker is not None:
-                self.ocr_worker.submit('disc', cropped, self.parser)
+                saved_path = self.screenshot_cache.get_saved_path('drive_disk', index)
+                self.ocr_worker.submit('disc', saved_path or cropped, self.parser)
         except Exception as e:
             log.error(f"保存截图失败({row+1},{col+1}): {e}")
 
     def _save_debug_screenshot(self, name: str) -> Optional[str]:
         """保存整屏诊断截图，失败不影响流程"""
         try:
-            debug_dir = os_utils.get_path_under_work_dir('.debug', 'inventory_screenshots')
-            os.makedirs(debug_dir, exist_ok=True)
-            path = os.path.join(debug_dir, f'{name}.png')
+            debug_dir = screenshots_dir(self.ctx)
+            path = str(debug_dir / f'{name}.png')
             cv2.imwrite(path, cv2.cvtColor(self.screenshot(), cv2.COLOR_RGB2BGR))
             log.info(f'诊断截图已保存: {path}')
             return path
@@ -199,11 +227,15 @@ class DriveDiskScanApp(ZApplication):
 
     def _storage_rect(self):
         """驱动盘仓库列表区域"""
-        return self.ctx.screen_loader.get_area('仓库-驱动仓库', '驱动盘仓库').rect
+        return self.ctx.screen_loader.get_area(
+            STORAGE_SCREEN_NAME, '驱动盘仓库'
+        ).rect
 
     def _detail_rect(self):
         """右侧详情面板区域（固定区域，OCR 与点击校验都用它）"""
-        return self.ctx.screen_loader.get_area('仓库-驱动仓库', '驱动盘属性').rect
+        return self.ctx.screen_loader.get_area(
+            STORAGE_SCREEN_NAME, '驱动盘属性'
+        ).rect
 
     def _detail_signature(self, screenshot: MatLike) -> Optional[MatLike]:
         """右侧详情区的灰度缩略图，用于判断「这一下点击有没有真的切换格子」"""
@@ -213,8 +245,7 @@ class DriveDiskScanApp(ZApplication):
             if patch is None or patch.size == 0:
                 return None
             gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY)
-            return cv2.resize(gray, (drive_disk_scan_const.DETAIL_SIG_SIZE,
-                                     drive_disk_scan_const.DETAIL_SIG_SIZE))
+            return cv2.resize(gray, (DETAIL_SIG_SIZE, DETAIL_SIG_SIZE))
         except Exception as e:
             log.debug(f'提取详情区指纹失败: {e}')
             return None
@@ -225,7 +256,7 @@ class DriveDiskScanApp(ZApplication):
         内容判据只看亮度，并排除选中态的青色横条，因此不受色相偏移影响，
         用户开滤镜/HDR 时仍然成立。实测满格 0.29~0.41，空槽接近 0。
         """
-        half = drive_disk_scan_const.CELL_PATCH_HALF
+        half = CELL_PATCH_HALF
         x, y = int(point.x), int(point.y)
         h, w = screenshot.shape[0], screenshot.shape[1]
         patch = screenshot[max(0, y - half):min(h, y + half), max(0, x - half):min(w, x + half)]
@@ -236,7 +267,7 @@ class DriveDiskScanApp(ZApplication):
         s = hsv[:, :, 1].astype(int)
         hue = hsv[:, :, 0].astype(int)
         cyan = (np.abs(hue - 84) <= 70) & (s >= 245) & (v >= 245)
-        content = (v > drive_disk_scan_const.CELL_CONTENT_MIN_V) & (~cyan)
+        content = (v > CELL_CONTENT_MIN_V) & (~cyan)
         return float(content.mean())
 
     def _fit_axis(self, values: list[float], default_pitch: float,
@@ -251,7 +282,7 @@ class DriveDiskScanApp(ZApplication):
             return None
 
         vals = sorted(values)
-        tol = default_pitch * drive_disk_scan_const.GRID_CLUSTER_TOL_RATIO
+        tol = default_pitch * GRID_CLUSTER_TOL_RATIO
         groups: list[list[float]] = [[vals[0]]]
         for v in vals[1:]:
             if v - groups[-1][-1] <= tol:
@@ -280,7 +311,7 @@ class DriveDiskScanApp(ZApplication):
     def _detect_points(self, screen: MatLike) -> list[Point]:
         """跑一次方格检测，返回所有候选格的中心点（可能为空）"""
         points: list[Point] = []
-        cv_ctx = self.ctx.cv_service.run_pipeline('驱动盘方格', screen)
+        cv_ctx = run_plugin_pipeline(self.ctx, '驱动盘方格', screen)
         if cv_ctx.error_str is not None:
             log.warning(f'方格检测流水线报错：{cv_ctx.error_str}')
             return points
@@ -297,11 +328,11 @@ class DriveDiskScanApp(ZApplication):
 
         spec: Optional[tuple[float, float, float, float]] = None
         note = ''
-        if len(points) >= drive_disk_scan_const.GRID_FIT_MIN_POINTS:
-            fx = self._fit_axis([p.x for p in points], drive_disk_scan_const.GRID_DX_FALLBACK,
-                                drive_disk_scan_const.GRID_DX_RANGE, rect.x1, rect.x2)
-            fy = self._fit_axis([p.y for p in points], drive_disk_scan_const.GRID_DY_FALLBACK,
-                                drive_disk_scan_const.GRID_DY_RANGE, rect.y1, rect.y2)
+        if len(points) >= GRID_FIT_MIN_POINTS:
+            fx = self._fit_axis([p.x for p in points], GRID_DX_FALLBACK,
+                                GRID_DX_RANGE, rect.x1, rect.x2)
+            fy = self._fit_axis([p.y for p in points], GRID_DY_FALLBACK,
+                                GRID_DY_RANGE, rect.y1, rect.y2)
             if fx is not None and fy is not None:
                 x0, dx, cols = fx
                 y0, dy, rows = fy
@@ -312,15 +343,15 @@ class DriveDiskScanApp(ZApplication):
             spec = self._grid_spec
             note = f'检测点仅 {len(points)} 个，沿用上一次网格'
         if spec is None:
-            x0, y0 = drive_disk_scan_const.GRID_ORIGIN_FALLBACK
-            spec = (x0, y0, drive_disk_scan_const.GRID_DX_FALLBACK, drive_disk_scan_const.GRID_DY_FALLBACK)
+            x0, y0 = GRID_ORIGIN_FALLBACK
+            spec = (x0, y0, GRID_DX_FALLBACK, GRID_DY_FALLBACK)
             note = f'检测点仅 {len(points)} 个，使用默认网格几何'
 
         x0, y0, dx, dy = spec
-        cols = int((rect.x2 - x0) // dx) + 1 if rect.x2 > x0 else drive_disk_scan_const.GRID_COLS_FALLBACK
-        rows = int((rect.y2 - y0) // dy) + 1 if rect.y2 > y0 else drive_disk_scan_const.GRID_ROWS_FALLBACK
-        cols = max(1, min(cols, drive_disk_scan_const.GRID_COLS_FALLBACK + 1))
-        rows = max(1, min(rows, drive_disk_scan_const.GRID_ROWS_FALLBACK + 1))
+        cols = int((rect.x2 - x0) // dx) + 1 if rect.x2 > x0 else GRID_COLS_FALLBACK
+        rows = int((rect.y2 - y0) // dy) + 1 if rect.y2 > y0 else GRID_ROWS_FALLBACK
+        cols = max(1, min(cols, GRID_COLS_FALLBACK + 1))
+        rows = max(1, min(rows, GRID_ROWS_FALLBACK + 1))
 
         grid = [[Point(x0 + c * dx, y0 + r * dy) for c in range(cols)] for r in range(rows)]
         self._grid_spec = (x0, y0, dx, dy)
@@ -330,34 +361,28 @@ class DriveDiskScanApp(ZApplication):
         """等待右侧详情面板相对点击前发生变化"""
         if prev is None:
             return True
-        for _ in range(drive_disk_scan_const.DETAIL_WAIT_ROUNDS):
-            time.sleep(drive_disk_scan_const.DETAIL_WAIT_INTERVAL)
+        for _ in range(DETAIL_WAIT_ROUNDS):
+            if not sleep_interruptible(self.ctx, DETAIL_WAIT_INTERVAL):
+                return False
             cur = self._detail_signature(self.screenshot())
             if cur is None:
                 return True
             diff = float(np.abs(cur.astype(np.int16) - prev.astype(np.int16)).mean())
-            if diff >= drive_disk_scan_const.DETAIL_CHANGE_MIN_DIFF:
+            if diff >= DETAIL_CHANGE_MIN_DIFF:
                 return True
         return False
 
-    def _park_mouse(self) -> None:
-        """把鼠标移到左上角，去掉格子上的悬停高亮
-
-        截图里带悬停高亮时，同一格两次截图的像素不一致，内容去重（MD5）失效会重复入库，
-        并让「整页无新增」永远不成立——翻到列表底部后一直空转。
-        """
-        self.ctx.controller.mouse_move(Point(0, 0))
-        time.sleep(0.03)
-
     def _ensure_selected(self, target: Point, row: int, col: int) -> bool:
-        """点击一个格子并确认它真的被选中
+        """点击一个格子并确认右侧详情面板已刷新（不再每格归位鼠标）。
 
         Returns:
-            True 需要截取该格；False 该格是空槽，跳过
+            True 需要截取该格；False 该格是空槽或收到停止信号，跳过
         """
+        if is_stop_requested(self.ctx):
+            return False
         screen = self.screenshot()
         ratio = self._cell_content_ratio(screen, target)
-        if ratio < drive_disk_scan_const.CELL_EMPTY_CONTENT_RATIO:
+        if ratio < CELL_EMPTY_CONTENT_RATIO:
             self.empty_cells += 1
             log.debug(f'({row + 1},{col + 1}) 判定为空槽（内容占比 {ratio:.3f}），跳过')
             return False
@@ -365,21 +390,22 @@ class DriveDiskScanApp(ZApplication):
         prev = self._detail_signature(screen)
         self.ctx.controller.click(target)
         if self._wait_detail_changed(prev):
-            self._park_mouse()
             return True
+        if is_stop_requested(self.ctx):
+            return False
 
         # 再点一次，轻微右移，兼容点击落在格子边缘没触发的情况
         self.ctx.controller.click(Point(target.x + 8, target.y))
         if self._wait_detail_changed(prev):
-            self._park_mouse()
             return True
+        if is_stop_requested(self.ctx):
+            return False
 
         self.click_miss += 1
         log.warning(
             f'({row + 1},{col + 1}) 点击后详情面板未变化：可能是格子边缘点偏，'
             f'也可能与前一个盘完全同款。仍按当前画面取样，由内容去重兜底'
         )
-        self._park_mouse()
         return True
 
     def _scan_done(self, reason: str) -> OperationRoundResult:
@@ -435,12 +461,12 @@ class DriveDiskScanApp(ZApplication):
 
         self.repo_total = ocr_repo_total(self)
 
-        if grid_count >= drive_disk_scan_const.GRID_PRECHECK_MIN_COUNT:
+        if grid_count >= GRID_PRECHECK_MIN_COUNT:
             log.info(f'识别自检通过[{self.op_name}]：检测到 {grid_count} 个方格，仓库共有 {self.repo_total} 个'
                      f'（{note}）')
             return self.round_success('继续扫描')
 
-        if grid_count >= drive_disk_scan_const.GRID_FIT_MIN_POINTS:
+        if grid_count >= GRID_FIT_MIN_POINTS:
             log.warning(
                 f'识别自检[{self.op_name}]：仅检测到 {grid_count} 个方格，已按网格几何补齐（{note}）。'
                 f'扫描会继续进行；若结果数量明显偏少，请检查 HDR/显卡滤镜/语言/分辨率设置'
@@ -448,12 +474,12 @@ class DriveDiskScanApp(ZApplication):
             return self.round_success('继续扫描')
 
         if self.repo_total is not None and self.repo_total > 0:
-            self._save_debug_screenshot(f'precheck_fail_{self.app_id}')
+            saved_path = self._save_debug_screenshot(f'precheck_fail_{self.scan_tag}')
             msg = (
                 f'画面识别异常[{self.op_name}]：仓库内共有 {self.repo_total} 个，但只检测到 {grid_count} 个方格，'
                 f'连网格原点都无法校准，已中止。请检查：游戏语言=简体中文、分辨率 1920x1080(16:9)、'
                 f'HDR 关闭、显卡滤镜/色彩增强/护眼模式关闭、Windows 显示缩放 100%。'
-                f'诊断截图：.debug/inventory_screenshots/precheck_fail_{self.app_id}.png'
+                f'诊断截图：{saved_path}'
             )
             log.error(msg)
             return self.round_fail(msg)
@@ -505,26 +531,31 @@ class DriveDiskScanApp(ZApplication):
         if self.current_col_idx >= len(current_row):
             return self._scan_done('当前行已到末尾')
 
-        # 逐格处理：判空 -> 点击 -> 确认真的选中 -> 稳定截图入库
+        # 逐格处理：判空 -> 点击 -> 确认真的选中 -> 稳定截图落盘
         while self.current_col_idx < len(current_row):
+            if is_stop_requested(self.ctx):
+                return self.round_fail('人工结束')
             row_i = self.current_row_idx
             col_i = self.current_col_idx
             target = current_row[col_i]
 
             if not self._ensure_selected(target, row_i, col_i):
+                if is_stop_requested(self.ctx):
+                    return self.round_fail('人工结束')
                 self.current_col_idx += 1
                 continue
 
-            # 等详情面板动画结束(连续两帧一致)再截取
-            # 动画过渡帧会让同一盘像素指纹变化(重复入库) 或与上一盘过渡帧相同(误判重复漏扫)
             current_screenshot = self._stable_screenshot()
+            if is_stop_requested(self.ctx):
+                return self.round_fail('人工结束')
             self._save_screenshot(row_i, col_i, current_screenshot)
             self.total_scanned += 1
             self.current_col_idx += 1
 
+        if is_stop_requested(self.ctx):
+            return self.round_fail('人工结束')
+
         # 行结束：下一行存在则换行；否则滚轮翻页
-        # 点击统一由 scan_current_row 的逐格逻辑负责，这里不预点，
-        # 免得同一格被点两次、详情面板自然不变而被误判成「点击失效」
         next_row = self.current_row_idx + 1
 
         if next_row < len(self.grid_rows) and len(self.grid_rows[next_row]) > 0:
@@ -534,25 +565,17 @@ class DriveDiskScanApp(ZApplication):
 
         # 没有更多已检测的行：滚轮向下翻页(安全阀: 签名判重/连续未动/位移校验/轮数上限)
         self.scroll_rounds += 1
-        # 进度提示：大仓库扫描耗时以分钟计，让用户知道没有卡死
-        try:
-            scanned_now = (len(self.ocr_worker.scanned_discs)
-                           if self.ocr_worker is not None else 0)
-            if self.repo_total is not None:
-                log.info(f'[进度] 第 {self.scroll_rounds} 次翻页，已入库 {scanned_now}'
-                         f' / 仓库约 {self.repo_total} 盘（每页36盘约1分钟，请耐心等待）')
-            else:
-                log.info(f'[进度] 第 {self.scroll_rounds} 次翻页，已入库 {scanned_now} 盘')
-        except Exception:
-            pass
+        if self.screenshot_cache is not None:
+            new_count = self.screenshot_cache.get_new_count(self.cache_type)
+        else:
+            new_count = self._last_scroll_new_count + 1
+        if self.repo_total is not None:
+            log.info(f'[进度] 第 {self.scroll_rounds} 次翻页，已截图 {new_count} / 仓库约 {self.repo_total} 个')
+        else:
+            log.info(f'[进度] 第 {self.scroll_rounds} 次翻页，已截图 {new_count} 个')
         if self.scroll_rounds > 400:
             log.warning(f"滚动轮数达到上限 {self.scroll_rounds}，强制结束扫描")
             return self._scan_done('滚动轮数达到上限')
-        # 整页零新增判定：本轮扫到的格子全部已入库 说明列表没有前进 已到底
-        if self.screenshot_cache is not None:
-            new_count = self.screenshot_cache.get_new_count('drive_disk')
-        else:
-            new_count = self._last_scroll_new_count + 1
         new_since = new_count - self._last_scroll_new_count
         self._last_scroll_new_count = new_count
         if new_since == 0:
@@ -565,12 +588,13 @@ class DriveDiskScanApp(ZApplication):
         # 翻页有效性校验：滚轮没生效时旧逻辑会当成「已到底」静默结束
         before = self._grid_region_signature()
         self.ctx.controller.scroll(3, self._scroll_list_center())
-        time.sleep(0.5)  # 等滚动动画结束
+        if not sleep_interruptible(self.ctx, 0.5):
+            return self.round_fail('人工结束')
         after = self._grid_region_signature()
 
         if before is not None and after is not None and before.shape == after.shape:
             diff = float(np.abs(before.astype(np.int16) - after.astype(np.int16)).mean())
-            if diff < drive_disk_scan_const.SCROLL_MOVE_MIN_DIFF:
+            if diff < SCROLL_MOVE_MIN_DIFF:
                 remaining = None if self.repo_total is None else self.repo_total - new_count
                 # 滚不动有两种含义，按「翻了几轮 + 已扫到多少」区分：
                 # 刚开局就滚不动且几乎没扫到东西 = 滚轮没生效（真故障）；
@@ -579,7 +603,7 @@ class DriveDiskScanApp(ZApplication):
                 stalled_early = self.scroll_rounds <= 2 and scanned_ratio < 0.5
 
                 if stalled_early:
-                    self._save_debug_screenshot(f'scroll_no_move_{self.app_id}')
+                    saved_path = self._save_debug_screenshot(f'scroll_no_move_{self.scan_tag}')
                     detail = (
                         f'仓库共 {self.repo_total} 个，已识别 {new_count} 个，尚有 {remaining} 个未扫到'
                         if remaining is not None
@@ -588,7 +612,7 @@ class DriveDiskScanApp(ZApplication):
                     msg = (
                         f'滚轮翻页无效：{detail}。继续扫描只会重复同一页，已中止。'
                         f'常见原因是详情面板遮挡列表或滚动位置落在列表之外；'
-                        f'诊断截图 .debug/inventory_screenshots/scroll_no_move_{self.app_id}.png'
+                        f'诊断截图 {saved_path}'
                     )
                     log.error(msg)
                     return self.round_fail(msg)

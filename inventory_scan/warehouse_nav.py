@@ -11,18 +11,15 @@ TAB-驱动盘 固定坐标点空，导致 仓库/大世界 反复横跳。
 3. 打开仓库仍走基座 goto_screen（大世界→菜单→底部-仓库 点击链实测在漂移窗口下同样有效）
 """
 
-from typing import Optional
 
-from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.utils import cv2_utils
 from one_dragon.utils.log_utils import log
 
-# 顶部标题条 OCR 区域：全宽 x 顶部 200px（design 坐标，截图已归一化）
-_TITLE_RECT = Rect(0, 0, 1920, 200)
-
-# 页签图标条搜索带：右上横带。标准 16:9 下页签条在 x≈1450-1760，
-# 漂移窗口下整体左移可到 x≈1200，取 (1050, 70)-(1920, 250) 覆盖全部情况。
-_TAB_SEARCH_RECT = Rect(1050, 70, 1920, 250)
+from .plugin_workspace import (
+    STORAGE_SCREEN_NAME,
+    is_stop_requested,
+    sleep_interruptible,
+)
 
 
 def read_top_title(operation) -> str:
@@ -32,14 +29,18 @@ def read_top_title(operation) -> str:
         operation: 具备 ctx 与 screenshot() 的 Operation 实例
     """
     screen = operation.screenshot()
-    results = operation.ctx.ocr.crop_and_run_ocr(screen, _TITLE_RECT)
+    title_area = operation.ctx.screen_loader.get_area(
+        STORAGE_SCREEN_NAME, '顶部标题'
+    )
+    results = operation.ctx.ocr.crop_and_run_ocr(screen, title_area.rect)
     return ' '.join(results.keys())
 
 
 def _load_tab_template(tab_asset_name: str):
     """加载插件自带的页签图标模板，BGR 转 RGB 与框架截图色序一致。"""
-    import cv2
     from pathlib import Path
+
+    import cv2
     tpl_path = Path(__file__).parent / 'assets' / 'ui' / tab_asset_name
     if not tpl_path.exists():
         return None
@@ -67,10 +68,12 @@ def click_warehouse_tab(operation, tab_asset_name: str, target_keyword: str,
         log.warning(f'{label} 页签模板缺失: {tab_asset_name}')
         return False
 
-    import time
     screen = operation.screenshot()
-    x1, y1 = int(_TAB_SEARCH_RECT.x1), int(_TAB_SEARCH_RECT.y1)
-    x2, y2 = int(_TAB_SEARCH_RECT.x2), int(_TAB_SEARCH_RECT.y2)
+    tab_rect = operation.ctx.screen_loader.get_area(
+        STORAGE_SCREEN_NAME, '页签搜索区'
+    ).rect
+    x1, y1 = int(tab_rect.x1), int(tab_rect.y1)
+    x2, y2 = int(tab_rect.x2), int(tab_rect.y2)
     region = screen[y1:y2, x1:x2]
     match_list = cv2_utils.match_template(source=region, template=template,
                                           threshold=0.7, ignore_inf=True)
@@ -84,7 +87,8 @@ def click_warehouse_tab(operation, tab_asset_name: str, target_keyword: str,
     log.info(f'{label} 页签模板命中 design=({design_x},{design_y}) 相似度={best.confidence:.3f}')
     from one_dragon.base.geometry.point import Point
     operation.ctx.controller.click(Point(design_x, design_y))
-    time.sleep(1.5)
+    if not sleep_interruptible(operation.ctx, 1.5):
+        return False
 
     title = read_top_title(operation)
     ok = target_keyword in title
@@ -92,7 +96,7 @@ def click_warehouse_tab(operation, tab_asset_name: str, target_keyword: str,
     return ok
 
 
-def goto_drive_warehouse(operation, base_goto) -> Optional[str]:
+def goto_drive_warehouse(operation, base_goto) -> str | None:
     """鲁棒导航到 仓库-驱动仓库。
 
     Args:
@@ -120,6 +124,8 @@ def goto_drive_warehouse(operation, base_goto) -> Optional[str]:
 
     # 打开后用宽区标题复核（不信任 goto_screen 的固定 rect 识别）
     for _ in range(3):
+        if is_stop_requested(operation.ctx):
+            return '人工结束'
         title = read_top_title(operation)
         if '驱动仓库' in title:
             return None
@@ -127,6 +133,6 @@ def goto_drive_warehouse(operation, base_goto) -> Optional[str]:
             if click_warehouse_tab(operation, 'tab_drive.png', '驱动仓库', label='驱动盘'):
                 return None
             return '音擎仓库页点驱动盘页签失败'
-        import time
-        time.sleep(1)
+        if not sleep_interruptible(operation.ctx, 1.0):
+            return '人工结束'
     return f'打开仓库后标题未识别: {title!r}'

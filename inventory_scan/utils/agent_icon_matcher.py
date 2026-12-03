@@ -13,25 +13,24 @@ import cv2
 import numpy as np
 from cv2.typing import MatLike
 
-from one_dragon.utils import cv2_utils, os_utils
+from one_dragon.utils import cv2_utils
 from one_dragon.utils.log_utils import log
+
+from ..plugin_workspace import icon_crops_dir, plugin_wiki_dir
 
 
 class AgentIconMatcher:
     """代理人头像匹配器"""
 
     def __init__(self, save_debug_images: bool = True):
-        from ..plugin_workspace import plugin_wiki_dir
-        self.icon_dir = os.path.join(plugin_wiki_dir(), 'icons')
+        self.icon_dir = str(plugin_wiki_dir() / 'icons')
         self.icon_cache: Dict[str, MatLike] = {}
         self.translation_dict: Dict = {}
         self.save_debug_images = save_debug_images
-        self.debug_dir = os_utils.get_path_under_work_dir('.debug', 'icon_crops')
+        self.debug_dir = str(icon_crops_dir()) if save_debug_images else ''
         self._unique_crops: Dict[str, Dict[str, Any]] = {}
         self._unique_crop_seq: int = 0
         self._hash_distance_threshold = 2
-        if save_debug_images:
-            os.makedirs(self.debug_dir, exist_ok=True)
         self._load_icons()
         self._load_translation_dict()
 
@@ -50,12 +49,10 @@ class AgentIconMatcher:
 
     def _load_translation_dict(self):
         """加载翻译字典"""
-        from ..plugin_workspace import plugin_wiki_dir
-        dict_path = os.path.join(plugin_wiki_dir(), 'zzz_translation.json')
+        dict_path = plugin_wiki_dir() / 'zzz_translation.json'
         try:
-            if os.path.exists(dict_path):
-                import json
-                with open(dict_path, 'r', encoding='utf-8') as f:
+            if dict_path.exists():
+                with dict_path.open('r', encoding='utf-8') as f:
                     self.translation_dict = json.load(f)
                 log.debug(f"加载翻译字典成功: {dict_path}")
         except Exception as e:

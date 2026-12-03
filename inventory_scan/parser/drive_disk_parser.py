@@ -94,9 +94,10 @@ class DriveDiskParser:
         )
         self.icon_matcher = AgentIconMatcher()
 
+        from ..plugin_workspace import errors_dir
+
         # 异常数据保存目录
-        self.error_dir = os_utils.get_path_under_work_dir('.debug', 'inventory_errors')
-        os.makedirs(self.error_dir, exist_ok=True)
+        self.error_dir = str(errors_dir())
 
     def parse_ocr_result(self, ocr_texts: List[Dict[str, Any]], screenshot=None, index: int = 0) -> Optional[Dict]:
         """

@@ -4,8 +4,9 @@ import time
 import urllib.request
 from urllib.error import HTTPError, URLError
 
-from one_dragon.utils import os_utils
 from one_dragon.utils.log_utils import log
+
+from ..plugin_workspace import plugin_wiki_dir
 
 
 class IconDownloader:
@@ -41,17 +42,11 @@ class IconDownloader:
     _failed_this_run = False
 
     def __init__(self):
-        # 图标保存路径：plugin_data/wiki_data/icons/（2026-11-06 迁出主仓 assets，避免 git 污染）
-        from ..plugin_workspace import plugin_wiki_dir
-        self.icons_dir = os.path.join(
-            plugin_wiki_dir(),
-            'icons'
-        )
+        # 图标保存路径：plugin_data/inventory_scan/wiki_data/icons/
+        wiki_dir = plugin_wiki_dir()
+        self.icons_dir = str(wiki_dir / 'icons')
         # 翻译数据路径
-        self.translation_path = os.path.join(
-            plugin_wiki_dir(),
-            'zzz_translation.json'
-        )
+        self.translation_path = str(wiki_dir / 'zzz_translation.json')
 
     def download_if_needed(self) -> bool:
         """已废弃：保留接口兼容，始终不下载。"""

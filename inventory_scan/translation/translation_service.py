@@ -3,20 +3,17 @@ import json
 import os
 from typing import Dict, Optional, Tuple
 
-from one_dragon.utils import os_utils
 from one_dragon.utils.log_utils import log
+
+from ..plugin_workspace import plugin_wiki_dir
 
 
 class TranslationService:
     """翻译服务"""
 
     def __init__(self):
-        # 从 plugin_data/wiki_data 读取字典（2026-11-06 迁出主仓 assets，避免 git 污染）
-        from ..plugin_workspace import plugin_wiki_dir
-        self.user_dict_path = os.path.join(
-            plugin_wiki_dir(),
-            'zzz_translation.json'
-        )
+        # 从 plugin_data/inventory_scan/wiki_data 读取字典
+        self.user_dict_path = str(plugin_wiki_dir() / 'zzz_translation.json')
         # 本项目只有一份字典：config/zzz_translation.json
         # “自带的默认字典”和“下载更新的字典”是同一个文件路径，只是我们预置了一份初始内容。
         self.translation_dict: Optional[Dict] = None

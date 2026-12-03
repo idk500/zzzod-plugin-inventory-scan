@@ -5,9 +5,10 @@ from typing import TYPE_CHECKING
 from one_dragon.base.operation.application.application_config import ApplicationConfig
 from one_dragon.base.operation.application.application_factory import ApplicationFactory
 from one_dragon.base.operation.application_base import Application
-from . import inventory_scan_const
-from .inventory_scan import InventoryScanApp
-from .inventory_scan_config import InventoryScanConfig
+
+from . import const
+from .app import InventoryScanApp
+from .config import InventoryScanConfig
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -15,12 +16,13 @@ if TYPE_CHECKING:
 
 class InventoryScanAppFactory(ApplicationFactory):
 
-    def __init__(self, ctx: ZContext):
-        ApplicationFactory.__init__(self, inventory_scan_const)
+    def __init__(self, ctx: ZContext) -> None:
+        ApplicationFactory.__init__(self, const)
         self.ctx: ZContext = ctx
 
     def create_application(self, instance_idx: int, group_id: str) -> Application:
-        return InventoryScanApp(self.ctx)
+        config = self.get_config(instance_idx, group_id)
+        return InventoryScanApp(self.ctx, config=config)
 
     def create_config(
         self, instance_idx: int, group_id: str

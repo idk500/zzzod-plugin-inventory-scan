@@ -1,7 +1,7 @@
 [project]
-name = "zzzod-plugin-life-on-line"
-version = "0.1.0"
-description = "Life on Line plugin for ZenlessZoneZero-OneDragon (migrated from built-in app)"
+name = "zzzod-plugin-inventory-scan"
+version = "1.4.7"
+description = "Inventory Scan plugin for ZenlessZoneZero-OneDragon"
 requires-python = ">=3.11"
 readme = "README.md"
 license = { text = "GPL-3.0" }

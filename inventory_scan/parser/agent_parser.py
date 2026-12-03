@@ -7,8 +7,9 @@ from typing import Any, Dict, List, Optional
 import cv2
 from cv2.typing import MatLike
 
-from one_dragon.utils import os_utils
 from one_dragon.utils.log_utils import log
+
+from ..plugin_workspace import errors_dir
 
 
 class AgentParser:
@@ -18,8 +19,7 @@ class AgentParser:
         self.agent_counter = 0
         self.scanned_agent_keys = set()  # 记录已扫描的角色key，用于去重
         # 异常数据保存目录
-        self.error_dir = os_utils.get_path_under_work_dir('.debug', 'inventory_errors')
-        os.makedirs(self.error_dir, exist_ok=True)
+        self.error_dir = str(errors_dir())
         # 延迟加载翻译服务
         self._translation_service = None
 

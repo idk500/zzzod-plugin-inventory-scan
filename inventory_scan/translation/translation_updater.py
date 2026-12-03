@@ -5,8 +5,9 @@ from datetime import datetime
 from typing import Dict, Optional
 from urllib.error import HTTPError, URLError
 
-from one_dragon.utils import os_utils
 from one_dragon.utils.log_utils import log
+
+from ..plugin_workspace import plugin_wiki_dir
 
 
 class TranslationUpdater:
@@ -22,12 +23,8 @@ class TranslationUpdater:
     _failed_this_run = False
 
     def __init__(self):
-        # 保存原始JSON到 plugin_data/wiki_data（2026-11-06 迁出主仓 assets，避免 git 污染）
-        from ..plugin_workspace import plugin_wiki_dir
-        self.dict_path = os.path.join(
-            plugin_wiki_dir(),
-            'zzz_translation.json'
-        )
+        # 保存原始 JSON 到 plugin_data/inventory_scan/wiki_data
+        self.dict_path = str(plugin_wiki_dir() / 'zzz_translation.json')
 
     def update_if_needed(self) -> bool:
         """如果需要则更新（每天一次）"""
