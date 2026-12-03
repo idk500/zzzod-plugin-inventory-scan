@@ -19,6 +19,14 @@ class InventoryScanSettingFlyout(AppSettingFlyout):
         )
         layout.addWidget(self.scan_drive_disk_opt)
 
+        self.only_max_level_drive_disk_opt = SwitchSettingCard(
+            icon='',
+            title='仅扫描满级驱动盘',
+            content='只保留 15 级驱动盘，遇到非满级盘后自动提前结束',
+            margins=self.card_margins,
+        )
+        layout.addWidget(self.only_max_level_drive_disk_opt)
+
         self.scan_wengine_opt = SwitchSettingCard(
             icon='',
             title='扫描音擎',
@@ -49,6 +57,9 @@ class InventoryScanSettingFlyout(AppSettingFlyout):
         )
         self.scan_drive_disk_opt.init_with_adapter(
             get_prop_adapter(config, 'scan_drive_disk')
+        )
+        self.only_max_level_drive_disk_opt.init_with_adapter(
+            get_prop_adapter(config, 'only_max_level_drive_disk')
         )
         self.scan_wengine_opt.init_with_adapter(
             get_prop_adapter(config, 'scan_wengine')

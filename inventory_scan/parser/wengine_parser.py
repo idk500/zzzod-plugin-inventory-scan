@@ -25,6 +25,23 @@ class WengineParser:
         self.icon_matcher = AgentIconMatcher()
         # 异常数据保存目录
         self.error_dir = str(errors_dir())
+        # B 级音擎（rank == 2）英文 key 集合，用于导出时过滤
+        self._b_rank_keys: set[str] = self._build_b_rank_keys()
+
+    def _build_b_rank_keys(self) -> set[str]:
+        keys: set[str] = set()
+        weapon_dict = (self.translation_service.translation_dict or {}).get('weapon', {})
+        for info in weapon_dict.values():
+            if not isinstance(info, dict) or info.get('rank') != 2:
+                continue
+            en_name = info.get('EN')
+            if isinstance(en_name, str) and en_name.strip():
+                keys.add(en_name.replace(' ', ''))
+        return keys
+
+    def is_b_rank(self, wengine_key: str) -> bool:
+        """判断给定音擎 key 是否为 B 级音擎。"""
+        return wengine_key in self._b_rank_keys
 
     def parse_ocr_result(self, ocr_items: List[Dict[str, Any]], screenshot: MatLike) -> Optional[Dict]:
         """

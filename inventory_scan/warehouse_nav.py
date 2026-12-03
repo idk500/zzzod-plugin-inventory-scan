@@ -17,7 +17,6 @@ from one_dragon.utils.log_utils import log
 
 from .plugin_workspace import (
     STORAGE_SCREEN_NAME,
-    is_stop_requested,
     sleep_interruptible,
 )
 
@@ -96,43 +95,35 @@ def click_warehouse_tab(operation, tab_asset_name: str, target_keyword: str,
     return ok
 
 
-def goto_drive_warehouse(operation, base_goto) -> str | None:
-    """鲁棒导航到 仓库-驱动仓库。
+def goto_drive_warehouse(operation, base_goto):
+    """鲁棒导航到 仓库-驱动仓库，直接返回 OperationRoundResult。
 
-    Args:
-        operation: 应用实例（具备 screenshot/ctx）
-        base_goto: 基座 round_by_goto_screen 方法（兜底路径）
-
-    Returns:
-        None 表示成功；否则返回失败原因文本
+    注意：base_goto (round_by_goto_screen) 是单步状态机接口，从大世界按菜单键后
+    会返回 RETRY（尚在中间画面「菜单」），此时应直接透传给节点进入下一轮，
+    不要在中间画面上空等识别仓库标题。
     """
     # 快路径：当前已在驱动仓库
     title = read_top_title(operation)
     if '驱动仓库' in title:
-        return None
+        return operation.round_success('已到达驱动仓库')
 
     # 已在音擎仓库 → 模板匹配点驱动盘页签
     if '音擎仓库' in title:
         if click_warehouse_tab(operation, 'tab_drive.png', '驱动仓库', label='驱动盘'):
-            return None
-        return '音擎仓库页点驱动盘页签失败'
+            return operation.round_success('已到达驱动仓库')
+        return operation.round_retry('音擎仓库页点驱动盘页签失败', wait=1.0)
 
-    # 其它画面 → 基座导航打开仓库（点击链在漂移窗口下有效，识别结果不作准）
+    # 其它画面 → 走基座路由一步步进入仓库；中间态（RETRY/WAIT）直接透传
     result = base_goto(screen_name='仓库-音擎仓库')
-    if result.is_fail:
-        return f'基座导航打开仓库失败: {result.status}'
+    if not result.is_success:
+        return result
 
-    # 打开后用宽区标题复核（不信任 goto_screen 的固定 rect 识别）
-    for _ in range(3):
-        if is_stop_requested(operation.ctx):
-            return '人工结束'
-        title = read_top_title(operation)
-        if '驱动仓库' in title:
-            return None
-        if '音擎仓库' in title:
-            if click_warehouse_tab(operation, 'tab_drive.png', '驱动仓库', label='驱动盘'):
-                return None
-            return '音擎仓库页点驱动盘页签失败'
-        if not sleep_interruptible(operation.ctx, 1.0):
-            return '人工结束'
-    return f'打开仓库后标题未识别: {title!r}'
+    # 基座已到达音擎仓库 → 切驱动盘页签
+    title = read_top_title(operation)
+    if '驱动仓库' in title:
+        return operation.round_success('已到达驱动仓库')
+    if '音擎仓库' in title:
+        if click_warehouse_tab(operation, 'tab_drive.png', '驱动仓库', label='驱动盘'):
+            return operation.round_success('已到达驱动仓库')
+        return operation.round_retry('音擎仓库页点驱动盘页签失败', wait=1.0)
+    return operation.round_retry(f'打开仓库后标题未识别: {title!r}', wait=1.0)

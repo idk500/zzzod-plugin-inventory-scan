@@ -41,6 +41,15 @@ class InventoryScanConfig(ApplicationConfig):
         self.update('scan_agent', new_value)
 
     @property
+    def only_max_level_drive_disk(self) -> bool:
+        """是否仅扫描满级（15 级）驱动盘"""
+        return self.get('only_max_level_drive_disk', False)
+
+    @only_max_level_drive_disk.setter
+    def only_max_level_drive_disk(self, new_value: bool) -> None:
+        self.update('only_max_level_drive_disk', new_value)
+
+    @property
     def auto_open_optimizer(self) -> bool:
         """导出成功后自动打开在线分析器网页，并弹出输出文件夹选中导出的 json"""
         return self.get('auto_open_optimizer', True)

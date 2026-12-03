@@ -76,13 +76,17 @@ class InventoryScanApp(ZApplication):
         )
 
         self.ocr_worker = OcrWorker(ctx)
-        # 音擎导航的逃逸只做一次标记
+        # 音擎 / 代理人导航的逃逸只做一次标记
         self._wengine_escaped: bool = False
+        self._agent_escaped: bool = False
         # 扫描前 OCR 到的游戏内驱动盘总数(用于导出审计) None 表示没读到
         self._disc_game_total: int | None = None
 
         self.drive_disk_scanner = DriveDiskScanApp(
-            ctx, screenshot_cache=self.screenshot_cache, ocr_worker=self.ocr_worker
+            ctx,
+            screenshot_cache=self.screenshot_cache,
+            ocr_worker=self.ocr_worker,
+            only_max_level=self.config.only_max_level_drive_disk,
         )
         self.wengine_scanner = WengineScanApp(
             ctx, screenshot_cache=self.screenshot_cache, ocr_worker=self.ocr_worker
@@ -159,15 +163,12 @@ class InventoryScanApp(ZApplication):
             log.debug(f'窗口宽高比检测跳过: {e}')
 
     @node_from(from_name='准备截图文件夹')
-    @operation_node(name='导航到驱动盘界面', node_max_retry_times=5)
+    @operation_node(name='导航到驱动盘界面', node_max_retry_times=10)
     def goto_drive_disk_screen(self) -> OperationRoundResult:
         """导航到驱动盘界面"""
         if not self._scan_drive_disk:
             return self.round_success('跳过驱动盘')
-        fail_reason = goto_drive_warehouse(self, self.round_by_goto_screen)
-        if fail_reason is None:
-            return self.round_success('已到达驱动仓库')
-        return self.round_retry(f'导航驱动仓库失败: {fail_reason}', wait=1.5)
+        return goto_drive_warehouse(self, self.round_by_goto_screen)
 
     @node_from(from_name='导航到驱动盘界面')
     @operation_node(name='扫描驱动盘')
@@ -189,11 +190,36 @@ class InventoryScanApp(ZApplication):
                 f'驱动盘扫描失败: {result.status}'
                 f'（已扫到的部分数据若非空会导出为 partial 文件，见日志）')
 
+    def _filter_export_items(
+        self, discs: list[dict], wengines: list[dict]
+    ) -> tuple[list[dict], list[dict]]:
+        """按配置过滤导出条目：始终过滤 B 级音擎；开启仅扫满级盘时只保留 15 级驱动盘。"""
+        filtered_wengines = [
+            w
+            for w in wengines
+            if not self.wengine_scanner.parser.is_b_rank(str(w.get('key', '')))
+        ]
+        b_removed = len(wengines) - len(filtered_wengines)
+        if b_removed > 0:
+            log.info(f'导出过滤: 已排除 {b_removed} 个 B 级音擎')
+
+        if self.config.only_max_level_drive_disk:
+            filtered_discs = [d for d in discs if d.get('level', 0) >= 15]
+            non_max = len(discs) - len(filtered_discs)
+            if non_max > 0:
+                log.info(f'导出过滤(仅满级盘): 已排除 {non_max} 个非 15 级驱动盘')
+        else:
+            filtered_discs = discs
+
+        return filtered_discs, filtered_wengines
+
     def _export_partial_on_abort(self) -> None:
         """扫描中断/失败时把已扫到的数据导出为 partial 文件，不白扫"""
         try:
-            discs = list(self.ocr_worker.scanned_discs or [])
-            wengines = list(self.ocr_worker.scanned_wengines or [])
+            discs, wengines = self._filter_export_items(
+                list(self.ocr_worker.scanned_discs or []),
+                list(self.ocr_worker.scanned_wengines or []),
+            )
             characters = list(self.ocr_worker.scanned_agents or [])
             if not (discs or wengines or characters):
                 log.info('中断导出: 尚未扫到任何数据，无部分数据可存')
@@ -321,6 +347,17 @@ class InventoryScanApp(ZApplication):
             self.ctx.controller.click(basic_area.center)
             return self.round_retry('点击代理人基础入口', wait=1.0)
 
+        # 音擎/驱动盘仓库画面属于 drive_disc_dismantle 作用域，当前应用下 round_by_goto_screen
+        # 无法直接识别，先执行一次 BackToNormalWorld 回到大世界再进菜单
+        if not self._agent_escaped:
+            op = BackToNormalWorld(self.ctx)
+            back_result = self.round_by_op_result(op.execute())
+            if not back_result.is_success:
+                self.ocr_worker.resume()
+                return back_result
+            self._agent_escaped = True
+            screen = self.screenshot()
+
         # 通过主程序标准「菜单」画面进入底部「代理人」
         nav_result = self.round_by_goto_screen(screen=screen, screen_name='菜单')
         if nav_result.is_fail:
@@ -431,10 +468,15 @@ class InventoryScanApp(ZApplication):
             if len(deduped) != len(raw_discs):
                 log.warning(f'导出去重: 原始 {len(raw_discs)} 条 → 去重后 {len(deduped)} 条 '
                             f'(移除翻页重叠重复 {len(raw_discs) - len(deduped)} 条)')
-            export_data['discs'] = deduped
+            export_data['discs'], export_data['wengines'] = self._filter_export_items(
+                deduped, export_data['wengines']
+            )
 
-            # 数量审计：游戏内总数 vs 导出条数 差值非零说明存在漏扫或多记
-            if self._disc_game_total is not None:
+            # 数量审计：游戏内总数 vs 导出条数（仅扫满级盘模式下跳过全量总数比对）
+            if (
+                self._disc_game_total is not None
+                and not self.config.only_max_level_drive_disk
+            ):
                 exported = len(export_data['discs'])
                 delta = exported - self._disc_game_total
                 export_data['audit'] = {

@@ -1,13 +1,12 @@
-import os
-import shutil
-import time
-from typing import TYPE_CHECKING, Optional
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 from cv2.typing import MatLike
+from one_dragon.base.controller.drag_timing import DragTiming
 from one_dragon.base.geometry.point import Point
-from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.base.operation.operation_round_result import OperationRoundResult
@@ -21,52 +20,32 @@ from ..plugin_workspace import (
     STORAGE_SCREEN_NAME,
     is_stop_requested,
     run_plugin_pipeline,
-    screenshots_dir,
     sleep_interruptible,
 )
-from ..repo_total import ocr_repo_total
 from ..screenshot_cache import ScreenshotCache
 
 if TYPE_CHECKING:
     from ..ocr_worker import OcrWorker
 
-# 扫描前识别自检：正常一页仓库远多于此数，低于它就说明画面识别出了问题（HDR/滤镜/分辨率/语言）
-GRID_PRECHECK_MIN_COUNT = 8
-# 翻页位移校验的帧差阈值（灰度缩略图平均绝对差）
-SCROLL_MOVE_MIN_DIFF = 8.0
-
-# 网格几何默认参数（1920x1080 实测：9 列、列距 135、行距 174、首格中心 (167, 319)）
-GRID_COLS_FALLBACK = 9
-GRID_ROWS_FALLBACK = 4
-GRID_DX_FALLBACK = 135.0
-GRID_DY_FALLBACK = 174.0
-GRID_ORIGIN_FALLBACK = (167.0, 319.0)
-
-# 拟合至少需要这么多检测点，少于此数用上一次成功的网格或默认几何
-GRID_FIT_MIN_POINTS = 4
-# 拟合出的间距必须落在此区间，否则判定检测乱掉、退回默认几何
-GRID_DX_RANGE = (110.0, 170.0)
-GRID_DY_RANGE = (145.0, 215.0)
-# 检测点聚类容差（按默认间距的比例算）
-GRID_CLUSTER_TOL_RATIO = 0.35
-
-# 空格判定：格子中心正方形内「有内容的像素」占比低于此值视为空槽，直接跳过不点击
-CELL_PATCH_HALF = 45
-CELL_EMPTY_CONTENT_RATIO = 0.12
-# 内容像素判据：亮度高于此值且不是选中态的青色
-CELL_CONTENT_MIN_V = 85
-
-# 点击生效校验：右侧详情区灰度缩略图平均绝对差超过此值才算「真的选中了新格子」
-DETAIL_CHANGE_MIN_DIFF = 2.0
-DETAIL_SIG_SIZE = 96
-DETAIL_WAIT_ROUNDS = 6
-DETAIL_WAIT_INTERVAL = 0.12
+MAX_SCROLL_ROUNDS = 400
+ROW_Y_TOLERANCE = 50
+DRAG_MOVE_MIN_DIFF = 5.0
+# Unity ScrollRect 启拖死区补偿（像素）：补偿起手空白但不过冲触发多跳一行
+DRAG_THRESHOLD_COMPENSATION = 10
+# 匀速慢拖 + 到达终点后停顿 0.25s 再松手，消除惯性滑行，避免跨过吸附阈值多跳一行
+PAGE_DRAG_TIMING = DragTiming(press_wait=0.08, move_duration=0.8, release_wait=0.25)
 
 
 class DriveDiskScanApp(ZOperation):
+    """驱动盘/音擎仓库扫描操作：逐行扫描当前页，页尾从第 4 行拖到第 2 行翻页。"""
 
-    def __init__(self, ctx: ZContext, screenshot_cache: Optional[ScreenshotCache] = None,
-                 ocr_worker: Optional["OcrWorker"] = None):
+    def __init__(
+        self,
+        ctx: ZContext,
+        screenshot_cache: ScreenshotCache | None = None,
+        ocr_worker: OcrWorker | None = None,
+        only_max_level: bool = False,
+    ) -> None:
         ZOperation.__init__(
             self,
             ctx=ctx,
@@ -75,82 +54,26 @@ class DriveDiskScanApp(ZOperation):
         )
         self.scan_tag: str = 'drive_disk_scan'
         self.cache_type: str = 'drive_disk'
+        self.only_max_level: bool = only_max_level
 
-        # 当前位置（行，列）从(0,0)开始，对应界面上的(1,1)
         self.current_row_idx: int = 0
         self.current_col_idx: int = 0
+        self.grid_rows: list[list[Point]] = []
+        self.total_scanned: int = 0
+        self._scroll_rounds: int = 0
+        self._last_page_new_count: int = 0
+        self._need_select_first: bool = False
+        self._at_bottom: bool = False
+        # 第 1 页顶部对齐时记录第 2 行的基准 y，后续翻页始终对齐此基准，避免误差累积
+        self._target_row1_y: float | None = None
 
-        # 网格信息（每次换行时更新）
-        self.grid_rows: list[list[Point]] = []  # 二维网格
-        self.total_scanned: int = 0  # 已扫描总数
-
-        # 截图缓存
-        self.screenshot_cache: Optional[ScreenshotCache] = screenshot_cache
-        self.ocr_worker = ocr_worker
-        # 截图临时文件夹和序号
-        self.screenshots_dir: Optional[str] = None
-        self.screenshot_index: int = 0  # 全局递增序号
-
-        # OCR处理标记
-        self.ocr_processed: bool = False  # 防止重复OCR
-
-        # 驱动盘属性解析器
+        self.screenshot_cache: ScreenshotCache | None = screenshot_cache
+        self.ocr_worker: OcrWorker | None = ocr_worker
+        self.screenshots_dir: str | None = None
+        self.screenshot_index: int = 0
         self.parser = DriveDiskParser()
-        # 本次扫描的导出文件路径
-        self.export_path: Optional[str] = None
 
-        # 滚动翻页安全阀
-        self.scroll_rounds: int = 0
-        self._all_dup_rounds: int = 0
-        self._last_scroll_new_count: int = 0
-
-        # 仓库标题 OCR 读到的已拥有总数（扫描前自检时读取，用于翻页位移校验）
-        self.repo_total: Optional[int] = None
-
-        # 网格几何（x0, y0, dx, dy）。拟合成功后缓存，翻页时检测不足也能沿用
-        self._grid_spec: Optional[tuple[float, float, float, float]] = None
-        # 扫描统计：空格跳过数、点击后详情未变化次数
-        self.empty_cells: int = 0
-        self.click_miss: int = 0
-
-    def execute(self) -> OperationResult:
-        """执行扫描"""
-        try:
-            result = super().execute()
-            return result
-        finally:
-            pass
-
-    def _prepare_screenshots_dir(self):
-        """准备截图临时文件夹"""
-        base_dir = str(screenshots_dir(self.ctx))
-
-        # 如果文件夹存在，清空
-        if os.path.exists(base_dir):
-            shutil.rmtree(base_dir)
-
-        os.makedirs(base_dir, exist_ok=True)
-        self.screenshots_dir = base_dir
-        log.debug(f"截图文件夹已准备: {self.screenshots_dir}")
-
-    def _stable_screenshot(self, max_rounds: int = 3, interval: float = 0.12) -> MatLike:
-        """等待画面稳定(连续两帧降采样灰度一致)后返回最新截图"""
-        screen = self.screenshot()
-        prev_gray: Optional[np.ndarray] = None
-        for _ in range(max_rounds):
-            if is_stop_requested(self.ctx):
-                break
-            small = cv2.resize(screen, (240, 135))
-            gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
-            if prev_gray is not None and float(np.abs(gray.astype(int) - prev_gray.astype(int)).mean()) < 0.5:
-                break
-            prev_gray = gray
-            if not sleep_interruptible(self.ctx, interval):
-                break
-            screen = self.screenshot()
-        return screen
-
-    def _save_screenshot(self, row: int, col: int, screenshot: MatLike):
+    def _save_screenshot(self, row: int, col: int, screenshot: MatLike) -> None:
         """裁剪右侧详情面板并去重落盘（WebP），同时提交给后台 OCR 线程并行解析。"""
         if self.screenshot_cache is None:
             return
@@ -167,485 +90,261 @@ class DriveDiskScanApp(ZOperation):
             if self.ocr_worker is not None:
                 saved_path = self.screenshot_cache.get_saved_path('drive_disk', index)
                 self.ocr_worker.submit('disc', saved_path or cropped, self.parser)
-        except Exception as e:
-            log.error(f"保存截图失败({row+1},{col+1}): {e}")
+        except Exception as e:  # noqa: BLE001
+            log.error(f'保存截图失败({row + 1},{col + 1}): {e}')
 
-    def _save_debug_screenshot(self, name: str) -> Optional[str]:
-        """保存整屏诊断截图，失败不影响流程"""
+    def _storage_signature(self, screen: MatLike) -> MatLike | None:
+        """取仓库列表区域的灰度缩略图，用于判断拖拽翻页后画面是否发生位移。"""
         try:
-            debug_dir = screenshots_dir(self.ctx)
-            path = str(debug_dir / f'{name}.png')
-            cv2.imwrite(path, cv2.cvtColor(self.screenshot(), cv2.COLOR_RGB2BGR))
-            log.info(f'诊断截图已保存: {path}')
-            return path
-        except Exception as e:
-            log.error(f'保存诊断截图失败: {e}')
-            return None
-
-    def _grid_region_signature(self) -> Optional[MatLike]:
-        """取当前网格外接矩形的固定尺寸灰度缩略图，用于比较翻页前后画面是否真的移动
-
-        用外接矩形而不是整屏，避免右侧详情面板和顶部计数条的变化干扰判断。
-        """
-        if not self.grid_rows:
-            return None
-        try:
-            xs = [p.x for row in self.grid_rows for p in row]
-            ys = [p.y for row in self.grid_rows for p in row]
-            x1 = max(0, int(min(xs)) - 30)
-            y1 = max(0, int(min(ys)) - 30)
-            x2 = int(max(xs)) + 30
-            y2 = int(max(ys)) + 30
-            region = self.screenshot()[y1:y2, x1:x2]
-            if region.size == 0:
-                return None
-            gray = cv2.cvtColor(region, cv2.COLOR_RGB2GRAY)
-            return cv2.resize(gray, (160, 160))
-        except Exception as e:
-            log.error(f'提取网格区域截图失败: {e}')
-            return None
-
-    def _scroll_list_center(self) -> Point:
-        """列表区域中心点，作为滚轮落点
-
-        旧逻辑把滚轮打在最后一行的第一个格子上，格子检测不全时可能落在列表外或滚动条外，
-        滚轮事件被吞掉却当成「已到底」。
-        """
-        if not self.grid_rows:
-            return Point(960, 540)
-        xs = [p.x for row in self.grid_rows for p in row]
-        ys = [p.y for row in self.grid_rows for p in row]
-        return Point((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
-
-    # ------------------------------------------------------------------
-    # 网格拟合
-    #
-    # 思路：仓库列表是等距固定网格，视觉检测只用来校准原点与间距。
-    # 即使只认出 2~3 个方格，也能按几何外推出整页 9x4 的点击点，
-    # 不会出现「认出几个就只点几个」的漏扫。
-    # ------------------------------------------------------------------
-
-    def _storage_rect(self):
-        """驱动盘仓库列表区域"""
-        return self.ctx.screen_loader.get_area(
-            STORAGE_SCREEN_NAME, '驱动盘仓库'
-        ).rect
-
-    def _detail_rect(self):
-        """右侧详情面板区域（固定区域，OCR 与点击校验都用它）"""
-        return self.ctx.screen_loader.get_area(
-            STORAGE_SCREEN_NAME, '驱动盘属性'
-        ).rect
-
-    def _detail_signature(self, screenshot: MatLike) -> Optional[MatLike]:
-        """右侧详情区的灰度缩略图，用于判断「这一下点击有没有真的切换格子」"""
-        try:
-            rect = self._detail_rect()
-            patch = screenshot[rect.y1:rect.y2, rect.x1:rect.x2]
+            rect = self.ctx.screen_loader.get_area(
+                STORAGE_SCREEN_NAME, '驱动盘仓库'
+            ).rect
+            patch = screen[rect.y1:rect.y2, rect.x1:rect.x2]
             if patch is None or patch.size == 0:
                 return None
             gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY)
-            return cv2.resize(gray, (DETAIL_SIG_SIZE, DETAIL_SIG_SIZE))
-        except Exception as e:
-            log.debug(f'提取详情区指纹失败: {e}')
+            return cv2.resize(gray, (160, 120))
+        except Exception:  # noqa: BLE001
             return None
 
-    def _cell_content_ratio(self, screenshot: MatLike, point: Point) -> float:
-        """格子中心区域「有内容的像素」占比，用于跳过空槽
-
-        内容判据只看亮度，并排除选中态的青色横条，因此不受色相偏移影响，
-        用户开滤镜/HDR 时仍然成立。实测满格 0.29~0.41，空槽接近 0。
-        """
-        half = CELL_PATCH_HALF
-        x, y = int(point.x), int(point.y)
-        h, w = screenshot.shape[0], screenshot.shape[1]
-        patch = screenshot[max(0, y - half):min(h, y + half), max(0, x - half):min(w, x + half)]
-        if patch.size == 0:
-            return 1.0  # 取不到就不判空，避免误跳过有效格
-        hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
-        v = hsv[:, :, 2].astype(int)
-        s = hsv[:, :, 1].astype(int)
-        hue = hsv[:, :, 0].astype(int)
-        cyan = (np.abs(hue - 84) <= 70) & (s >= 245) & (v >= 245)
-        content = (v > CELL_CONTENT_MIN_V) & (~cyan)
-        return float(content.mean())
-
-    def _fit_axis(self, values: list[float], default_pitch: float,
-                  pitch_range: tuple[float, float], start: int, end: int
-                  ) -> Optional[tuple[float, float, int]]:
-        """把一维检测坐标拟合成 (首格坐标, 间距, 格数)
-
-        先按容差聚类去掉重复检出，再取相邻间距的中位数作 pitch（比均值抗离群），
-        最后把首格向左回推到区域起点，保证「第一格」不会因为没检出而丢失。
-        """
-        if len(values) < 2:
-            return None
-
-        vals = sorted(values)
-        tol = default_pitch * GRID_CLUSTER_TOL_RATIO
-        groups: list[list[float]] = [[vals[0]]]
-        for v in vals[1:]:
-            if v - groups[-1][-1] <= tol:
-                groups[-1].append(v)
-            else:
-                groups.append([v])
-        centers = [float(np.mean(g)) for g in groups]
-
-        pitch = default_pitch
-        if len(centers) >= 2:
-            diffs = [centers[i + 1] - centers[i] for i in range(len(centers) - 1)]
-            candidate = float(np.median(diffs))
-            if pitch_range[0] <= candidate <= pitch_range[1]:
-                pitch = candidate
-            else:
-                log.warning(f'网格间距拟合结果 {candidate:.1f} 超出合理区间 {pitch_range}，改用默认 {default_pitch}')
-
-        origin = centers[0]
-        if end > start:
-            steps = int((origin - start) // pitch)
-            if steps > 0:
-                origin -= steps * pitch
-        count = int((end - origin) // pitch) + 1 if end > origin else 1
-        return origin, pitch, max(1, count)
-
-    def _detect_points(self, screen: MatLike) -> list[Point]:
-        """跑一次方格检测，返回所有候选格的中心点（可能为空）"""
-        points: list[Point] = []
+    def _detect_grid_rows(self, screen: MatLike) -> list[list[Point]]:
+        """通过插件本地 CV 流水线识别当前可见方格并按行聚类排序。"""
         cv_ctx = run_plugin_pipeline(self.ctx, '驱动盘方格', screen)
         if cv_ctx.error_str is not None:
-            log.warning(f'方格检测流水线报错：{cv_ctx.error_str}')
-            return points
+            log.warning(f'方格检测流水线报错: {cv_ctx.error_str}')
+            return []
         if cv_ctx.contours is None or len(cv_ctx.contours) == 0:
-            log.warning('方格检测未认出任何轮廓')
-            return points
-        for x1, y1, x2, y2 in cv_ctx.get_absolute_rects():
-            points.append(Point(x1 + (x2 - x1) / 2, y1 + (y2 - y1) / 2))
-        return points
+            return []
 
-    def _resolve_grid(self, points: list[Point]) -> tuple[list[list[Point]], str]:
-        """由检测点解析出完整网格；点不足时沿用上次网格或默认几何"""
-        rect = self._storage_rect()
+        all_grids = [
+            Point(x1 + (x2 - x1) / 2, y1 + (y2 - y1) / 2)
+            for x1, y1, x2, y2 in cv_ctx.get_absolute_rects()
+        ]
+        return self._sort_grids(all_grids)
 
-        spec: Optional[tuple[float, float, float, float]] = None
-        note = ''
-        if len(points) >= GRID_FIT_MIN_POINTS:
-            fx = self._fit_axis([p.x for p in points], GRID_DX_FALLBACK,
-                                GRID_DX_RANGE, rect.x1, rect.x2)
-            fy = self._fit_axis([p.y for p in points], GRID_DY_FALLBACK,
-                                GRID_DY_RANGE, rect.y1, rect.y2)
-            if fx is not None and fy is not None:
-                x0, dx, cols = fx
-                y0, dy, rows = fy
-                spec = (x0, y0, dx, dy)
-                note = f'拟合 {cols}列x{rows}行 间距({dx:.0f},{dy:.0f}) 原点({x0:.0f},{y0:.0f}) 检测点{len(points)}'
+    @staticmethod
+    def _sort_grids(all_disks: list[Point]) -> list[list[Point]]:
+        """将所有方格按 y 分行、同行按 x 从左到右排序。"""
+        if not all_disks:
+            return []
 
-        if spec is None and self._grid_spec is not None:
-            spec = self._grid_spec
-            note = f'检测点仅 {len(points)} 个，沿用上一次网格'
-        if spec is None:
-            x0, y0 = GRID_ORIGIN_FALLBACK
-            spec = (x0, y0, GRID_DX_FALLBACK, GRID_DY_FALLBACK)
-            note = f'检测点仅 {len(points)} 个，使用默认网格几何'
+        sorted_by_y = sorted(all_disks, key=lambda d: d.y)
+        rows: list[list[Point]] = []
+        current_row: list[Point] = [sorted_by_y[0]]
 
-        x0, y0, dx, dy = spec
-        cols = int((rect.x2 - x0) // dx) + 1 if rect.x2 > x0 else GRID_COLS_FALLBACK
-        rows = int((rect.y2 - y0) // dy) + 1 if rect.y2 > y0 else GRID_ROWS_FALLBACK
-        cols = max(1, min(cols, GRID_COLS_FALLBACK + 1))
-        rows = max(1, min(rows, GRID_ROWS_FALLBACK + 1))
+        for disk in sorted_by_y[1:]:
+            if abs(disk.y - current_row[0].y) <= ROW_Y_TOLERANCE:
+                current_row.append(disk)
+            else:
+                current_row.sort(key=lambda d: d.x)
+                rows.append(current_row)
+                current_row = [disk]
 
-        grid = [[Point(x0 + c * dx, y0 + r * dy) for c in range(cols)] for r in range(rows)]
-        self._grid_spec = (x0, y0, dx, dy)
-        return grid, f'{note}，本页按 {cols}列x{rows}行 扫描'
+        if current_row:
+            current_row.sort(key=lambda d: d.x)
+            rows.append(current_row)
 
-    def _wait_detail_changed(self, prev: Optional[MatLike]) -> bool:
-        """等待右侧详情面板相对点击前发生变化"""
-        if prev is None:
-            return True
-        for _ in range(DETAIL_WAIT_ROUNDS):
-            if not sleep_interruptible(self.ctx, DETAIL_WAIT_INTERVAL):
-                return False
-            cur = self._detail_signature(self.screenshot())
-            if cur is None:
-                return True
-            diff = float(np.abs(cur.astype(np.int16) - prev.astype(np.int16)).mean())
-            if diff >= DETAIL_CHANGE_MIN_DIFF:
-                return True
-        return False
-
-    def _ensure_selected(self, target: Point, row: int, col: int) -> bool:
-        """点击一个格子并确认右侧详情面板已刷新（不再每格归位鼠标）。
-
-        Returns:
-            True 需要截取该格；False 该格是空槽或收到停止信号，跳过
-        """
-        if is_stop_requested(self.ctx):
-            return False
-        screen = self.screenshot()
-        ratio = self._cell_content_ratio(screen, target)
-        if ratio < CELL_EMPTY_CONTENT_RATIO:
-            self.empty_cells += 1
-            log.debug(f'({row + 1},{col + 1}) 判定为空槽（内容占比 {ratio:.3f}），跳过')
-            return False
-
-        prev = self._detail_signature(screen)
-        self.ctx.controller.click(target)
-        if self._wait_detail_changed(prev):
-            return True
-        if is_stop_requested(self.ctx):
-            return False
-
-        # 再点一次，轻微右移，兼容点击落在格子边缘没触发的情况
-        self.ctx.controller.click(Point(target.x + 8, target.y))
-        if self._wait_detail_changed(prev):
-            return True
-        if is_stop_requested(self.ctx):
-            return False
-
-        self.click_miss += 1
-        log.warning(
-            f'({row + 1},{col + 1}) 点击后详情面板未变化：可能是格子边缘点偏，'
-            f'也可能与前一个盘完全同款。仍按当前画面取样，由内容去重兜底'
-        )
-        return True
-
-    def _scan_done(self, reason: str) -> OperationRoundResult:
-        """统一的扫描结束出口，顺带把本页统计打出来"""
-        log.info(
-            f'扫描结束（{reason}）：有效截图 {self.total_scanned} 个，'
-            f'空槽跳过 {self.empty_cells} 个，点击未生效 {self.click_miss} 次'
-        )
-        return self.round_success('扫描完成')
-
+        return rows
 
     @operation_node(name='初始化对齐', is_start_node=True)
     def initialize_align(self) -> OperationRoundResult:
-        """开始前点击(1,1)确保坐标对齐
+        """开始前点击 (1,1) 确保列表顶部对齐。"""
+        self.current_row_idx = 0
+        self.current_col_idx = 0
+        self.total_scanned = 0
+        self._scroll_rounds = 0
+        self._last_page_new_count = 0
+        self._need_select_first = False
+        self._at_bottom = False
+        self._target_row1_y = None
 
-        对齐点取自网格几何的首格，而不是「这次认出来的最小坐标」——
-        少检时也不会对到一个中间格上。
-        """
-        screen = self.last_screenshot
-        points = self._detect_points(screen)
-        grid, note = self._resolve_grid(points)
-        self.grid_rows = grid
+        self.ctx.controller.mouse_move(Point(0, 0))
+        if not sleep_interruptible(self.ctx, 0.05):
+            return self.round_fail('人工结束')
 
-        if not grid or not grid[0]:
+        screen = self.screenshot()
+        self.grid_rows = self._detect_grid_rows(screen)
+        if not self.grid_rows or len(self.grid_rows[0]) == 0:
             return self.round_success('网格为空')
 
-        self.ctx.controller.click(grid[0][0])
-        return self.round_success(f'已对齐到(1,1)：{note}')
+        self.ctx.controller.click(self.grid_rows[0][0])
+        if not sleep_interruptible(self.ctx, 0.1):
+            return self.round_fail('人工结束')
+        return self.round_success(f'已对齐到(1,1) 检测到{len(self.grid_rows)}行')
 
     @node_from(from_name='初始化对齐')
-    @operation_node(name='识别自检')
-    def precheck_recognition(self) -> OperationRoundResult:
-        """扫描前识别自检
-
-        方格检测用的是固定 HSV 阈值（要求饱和度/亮度都接近 255），HDR、显卡滤镜、
-        亮度对比度、分辨率或 UI 缩放一变就可能只剩一两个轮廓。
-
-        现在点击点由网格几何外推，检测只做校准，所以「少检」本身不会再造成漏扫，
-        这里只在两个边界上把关：
-        - 检测点 >= 8：正常，记录一条信息；
-        - 4~7 个点：几何仍然可信，告警后继续；
-        - < 4 个点且仓库标题读到有货：画面既认不出格子也确认不了，存诊断图并中止。
-        """
-        self.ctx.controller.mouse_move(Point(0, 0))
-        time.sleep(0.2)
-        screen = self.screenshot()
-
-        points = self._detect_points(screen)
-        grid_count = len(points)
-        grid, note = self._resolve_grid(points)
-        if grid and grid[0]:
-            self.grid_rows = grid
-
-        self.repo_total = ocr_repo_total(self)
-
-        if grid_count >= GRID_PRECHECK_MIN_COUNT:
-            log.info(f'识别自检通过[{self.op_name}]：检测到 {grid_count} 个方格，仓库共有 {self.repo_total} 个'
-                     f'（{note}）')
-            return self.round_success('继续扫描')
-
-        if grid_count >= GRID_FIT_MIN_POINTS:
-            log.warning(
-                f'识别自检[{self.op_name}]：仅检测到 {grid_count} 个方格，已按网格几何补齐（{note}）。'
-                f'扫描会继续进行；若结果数量明显偏少，请检查 HDR/显卡滤镜/语言/分辨率设置'
-            )
-            return self.round_success('继续扫描')
-
-        if self.repo_total is not None and self.repo_total > 0:
-            saved_path = self._save_debug_screenshot(f'precheck_fail_{self.scan_tag}')
-            msg = (
-                f'画面识别异常[{self.op_name}]：仓库内共有 {self.repo_total} 个，但只检测到 {grid_count} 个方格，'
-                f'连网格原点都无法校准，已中止。请检查：游戏语言=简体中文、分辨率 1920x1080(16:9)、'
-                f'HDR 关闭、显卡滤镜/色彩增强/护眼模式关闭、Windows 显示缩放 100%。'
-                f'诊断截图：{saved_path}'
-            )
-            log.error(msg)
-            return self.round_fail(msg)
-
-        log.warning(
-            f'识别自检[{self.op_name}]：仅检测到 {grid_count} 个方格（仓库总数读取为 {self.repo_total}），'
-            f'按默认网格几何继续（{note}）'
-        )
-        return self.round_success('继续扫描')
-
-    @node_from(from_name='识别自检', status='继续扫描')
-    @node_from(from_name='扫描当前行', status='换行')  # 换行后重新检测网格
-    @node_from(from_name='扫描当前行', status='滚动')  # 滚动后重新检测网格
+    @node_from(from_name='扫描当前行', status='换行')
+    @node_from(from_name='扫描当前行', status='滚动')
     @operation_node(name='检测网格')
     def detect_grid(self) -> OperationRoundResult:
-        """解析当前可见网格，生成整页点击点
+        """每次进入新行或拖拽翻页后重检当前可见网格坐标。"""
+        if is_stop_requested(self.ctx):
+            return self.round_fail('人工结束')
 
-        视觉检测只用来校准几何。认出来的方格越少，越依赖网格先验外推，
-        不会再出现「认出两个就只点两个」的漏扫。
-        """
-        self.ctx.controller.mouse_move(Point(0, 0))  # 移动鼠标到(0,0)，避免遮挡方格
-        time.sleep(0.05)
+        self.ctx.controller.mouse_move(Point(0, 0))
+        if not sleep_interruptible(self.ctx, 0.02):
+            return self.round_fail('人工结束')
+
         screen = self.screenshot()
+        self.grid_rows = self._detect_grid_rows(screen)
+        if not self.grid_rows:
+            return self.round_success('网格为空')
 
-        points = self._detect_points(screen)
-        grid, note = self._resolve_grid(points)
-        self.grid_rows = grid
+        # 拖拽翻页后先点目标起始行第 1 格（第 2 行，绝不碰第 1 行）再进入扫描
+        if self._need_select_first and self.current_row_idx < len(self.grid_rows):
+            self._need_select_first = False
+            start_row = self.grid_rows[self.current_row_idx]
+            if start_row:
+                self.ctx.controller.click(start_row[0])
+                if not sleep_interruptible(self.ctx, 0.15):
+                    return self.round_fail('人工结束')
+                self.screenshot()
 
-        if not grid or not grid[0]:
-            return self._scan_done('网格为空')
+        if self._target_row1_y is None and len(self.grid_rows) >= 2 and self.grid_rows[1]:
+            self._target_row1_y = self.grid_rows[1][0].y
 
-        log.info(f'[网格] {note}')
-        return self.round_success(note)
+        return self.round_success(
+            f'检测到{len(self.grid_rows)}行 第1行{len(self.grid_rows[0])}列'
+        )
+
+    def _should_stop_early(self) -> tuple[bool, str]:
+        """是否满足业务提前终止条件（子类可覆盖）。"""
+        if not self.only_max_level or self.cache_type != 'drive_disk':
+            return False, ''
+        if self.ocr_worker is None:
+            return False, ''
+        discs = self.ocr_worker.scanned_discs
+        if len(discs) >= 3 and all(d.get('level', 0) < 15 for d in discs[-3:]):
+            return True, '仅扫满级盘模式：连续检测到非满级驱动盘'
+        return False, ''
 
     @node_from(from_name='检测网格')
-    @node_from(from_name='扫描当前行', status='换行')  # 换行后继续扫描
     @operation_node(name='扫描当前行')
     def scan_current_row(self) -> OperationRoundResult:
-        """扫描当前行的所有格子（内部循环，不经过状态机）"""
+        """逐格扫描当前行；整页扫完后从最后一个可点击格子拖到区域上边缘翻页。"""
         if not self.grid_rows:
-            # 空仓库(或本页确实没有驱动盘)属正常结束，不再当作失败
-            return self._scan_done('未解析出网格，按空仓库处理')
+            return self.round_success('扫描完成')
 
-        # 检查是否超出范围
         if self.current_row_idx >= len(self.grid_rows):
-            return self._scan_done('已扫完所有行')
+            log.info(f'[{self.op_name}] 扫描完成，共扫描 {self.total_scanned} 格')
+            return self.round_success('扫描完成')
 
         current_row = self.grid_rows[self.current_row_idx]
         if self.current_col_idx >= len(current_row):
-            return self._scan_done('当前行已到末尾')
+            log.info(f'[{self.op_name}] 扫描完成，共扫描 {self.total_scanned} 格')
+            return self.round_success('扫描完成')
 
-        # 逐格处理：判空 -> 点击 -> 确认真的选中 -> 稳定截图落盘
         while self.current_col_idx < len(current_row):
             if is_stop_requested(self.ctx):
                 return self.round_fail('人工结束')
-            row_i = self.current_row_idx
-            col_i = self.current_col_idx
-            target = current_row[col_i]
+            stop_early, stop_reason = self._should_stop_early()
+            if stop_early:
+                log.info(f'[{self.op_name}] {stop_reason}，提前结束扫描')
+                return self.round_success('扫描完成')
 
-            if not self._ensure_selected(target, row_i, col_i):
-                if is_stop_requested(self.ctx):
-                    return self.round_fail('人工结束')
-                self.current_col_idx += 1
-                continue
+            current_screenshot = self.last_screenshot.copy()
+            self._save_screenshot(
+                self.current_row_idx, self.current_col_idx, current_screenshot
+            )
+            self.total_scanned += 1
 
-            current_screenshot = self._stable_screenshot()
+            next_col = self.current_col_idx + 1
+            if next_col >= len(current_row):
+                break
+
+            target = current_row[next_col]
+            log.debug(f'[点击] 同行，点击({self.current_row_idx},{next_col})')
+            self.ctx.controller.click(target)
+            self.current_col_idx = next_col
             if is_stop_requested(self.ctx):
                 return self.round_fail('人工结束')
-            self._save_screenshot(row_i, col_i, current_screenshot)
-            self.total_scanned += 1
-            self.current_col_idx += 1
+            self.screenshot()
 
         if is_stop_requested(self.ctx):
             return self.round_fail('人工结束')
 
-        # 行结束：下一行存在则换行；否则滚轮翻页
-        next_row = self.current_row_idx + 1
+        stop_early, stop_reason = self._should_stop_early()
+        if stop_early:
+            log.info(f'[{self.op_name}] {stop_reason}，提前结束扫描')
+            return self.round_success('扫描完成')
 
-        if next_row < len(self.grid_rows) and len(self.grid_rows[next_row]) > 0:
+        # 尚未到底时只扫前 3 行（0, 1, 2），不点击第 4 行避免触发游戏自动滚动；
+        # 扫完第 3 行后把第 4 行拖到第 1 行中心位置，确保新第 1 行完全露出
+        next_row = self.current_row_idx + 1
+        should_continue_in_page = (
+            next_row < len(self.grid_rows)
+            and len(self.grid_rows[next_row]) > 0
+            and (self._at_bottom or next_row < 3)
+        )
+        if should_continue_in_page:
+            target = self.grid_rows[next_row][0]
+            log.debug(f'[点击] 换行，点击({next_row},0)')
+            self.ctx.controller.click(target)
             self.current_row_idx = next_row
             self.current_col_idx = 0
+            if not sleep_interruptible(self.ctx, 0.15):
+                return self.round_fail('人工结束')
             return self.round_success('换行')
 
-        # 没有更多已检测的行：滚轮向下翻页(安全阀: 签名判重/连续未动/位移校验/轮数上限)
-        self.scroll_rounds += 1
+        # 已到底且当前页剩余行全部扫完，直接结束
+        if self._at_bottom or len(self.grid_rows) <= 3 or len(self.grid_rows[3]) == 0:
+            log.info(f'[{self.op_name}] 扫描完成，共扫描 {self.total_scanned} 格')
+            return self.round_success('扫描完成')
+
+        # 整页零新增保护：防止到底后重复翻页
         if self.screenshot_cache is not None:
             new_count = self.screenshot_cache.get_new_count(self.cache_type)
-        else:
-            new_count = self._last_scroll_new_count + 1
-        if self.repo_total is not None:
-            log.info(f'[进度] 第 {self.scroll_rounds} 次翻页，已截图 {new_count} / 仓库约 {self.repo_total} 个')
-        else:
-            log.info(f'[进度] 第 {self.scroll_rounds} 次翻页，已截图 {new_count} 个')
-        if self.scroll_rounds > 400:
-            log.warning(f"滚动轮数达到上限 {self.scroll_rounds}，强制结束扫描")
-            return self._scan_done('滚动轮数达到上限')
-        new_since = new_count - self._last_scroll_new_count
-        self._last_scroll_new_count = new_count
-        if new_since == 0:
-            self._all_dup_rounds += 1
-        else:
-            self._all_dup_rounds = 0
-        if self._all_dup_rounds >= 2:
-            return self._scan_done(f'连续 {self._all_dup_rounds} 轮整页无新增')
+            if self._scroll_rounds > 0 and new_count <= self._last_page_new_count:
+                log.info(f'[{self.op_name}] 本页无新增条目，已到达底部（共 {new_count} 个）')
+                return self.round_success('扫描完成')
+            self._last_page_new_count = new_count
 
-        # 翻页有效性校验：滚轮没生效时旧逻辑会当成「已到底」静默结束
-        before = self._grid_region_signature()
-        self.ctx.controller.scroll(3, self._scroll_list_center())
-        if not sleep_interruptible(self.ctx, 0.5):
+        self._scroll_rounds += 1
+        if self._scroll_rounds > MAX_SCROLL_ROUNDS:
+            log.warning(f'[{self.op_name}] 翻页轮数达到上限，强制结束扫描')
+            return self.round_success('扫描完成')
+
+        # 把第 4 行拖到第 1 页记录的第 2 行基准 y（向上微补 10px 抵消启拖空白，避免过冲多跳一行）
+        row4_cell = self.grid_rows[3][-1]
+        base_row1_y = (
+            self._target_row1_y
+            if self._target_row1_y is not None
+            else self.grid_rows[1][0].y
+        )
+        drag_end = Point(row4_cell.x, base_row1_y - DRAG_THRESHOLD_COMPENSATION)
+
+        # 拖拽前后都把鼠标移到 (0,0) 再截对比图，消除悬停高亮与底部回弹动画造成的假帧差
+        self.ctx.controller.mouse_move(Point(0, 0))
+        if not sleep_interruptible(self.ctx, 0.05):
             return self.round_fail('人工结束')
-        after = self._grid_region_signature()
+        before = self._storage_signature(self.screenshot())
 
+        log.info(
+            f'[{self.op_name}] 第 {self._scroll_rounds} 次拖拽翻页(第4行->第2行): '
+            f'({row4_cell.x:.0f},{row4_cell.y:.0f}) -> ({drag_end.x:.0f},{drag_end.y:.0f})'
+        )
+        self.ctx.controller.drag_to(
+            end=drag_end, start=row4_cell, timing=PAGE_DRAG_TIMING
+        )
+        self.ctx.controller.mouse_move(Point(0, 0))
+        if not sleep_interruptible(self.ctx, 0.45):
+            return self.round_fail('人工结束')
+
+        after = self._storage_signature(self.screenshot())
         if before is not None and after is not None and before.shape == after.shape:
             diff = float(np.abs(before.astype(np.int16) - after.astype(np.int16)).mean())
-            if diff < SCROLL_MOVE_MIN_DIFF:
-                remaining = None if self.repo_total is None else self.repo_total - new_count
-                # 滚不动有两种含义，按「翻了几轮 + 已扫到多少」区分：
-                # 刚开局就滚不动且几乎没扫到东西 = 滚轮没生效（真故障）；
-                # 已经翻过几页才滚不动 = 列表到底（正常结束）。
-                scanned_ratio = (new_count / self.repo_total) if self.repo_total else 1.0
-                stalled_early = self.scroll_rounds <= 2 and scanned_ratio < 0.5
+            if diff < DRAG_MOVE_MIN_DIFF:
+                log.info(f'[{self.op_name}] 拖拽后画面未移动(帧差 {diff:.2f})，已到底部，继续扫完最后一行')
+                self._at_bottom = True
+                target = self.grid_rows[3][0]
+                self.ctx.controller.click(target)
+                self.current_row_idx = 3
+                self.current_col_idx = 0
+                if not sleep_interruptible(self.ctx, 0.15):
+                    return self.round_fail('人工结束')
+                return self.round_success('换行')
 
-                if stalled_early:
-                    saved_path = self._save_debug_screenshot(f'scroll_no_move_{self.scan_tag}')
-                    detail = (
-                        f'仓库共 {self.repo_total} 个，已识别 {new_count} 个，尚有 {remaining} 个未扫到'
-                        if remaining is not None
-                        else f'本轮已新增 {new_since} 个但画面未移动，无法确认是否到底'
-                    )
-                    msg = (
-                        f'滚轮翻页无效：{detail}。继续扫描只会重复同一页，已中止。'
-                        f'常见原因是详情面板遮挡列表或滚动位置落在列表之外；'
-                        f'诊断截图 {saved_path}'
-                    )
-                    log.error(msg)
-                    return self.round_fail(msg)
-
-                return self._scan_done(
-                    f'滚动后画面未移动(帧差 {diff:.2f})，已识别 {new_count} 个'
-                    f'（仓库总数 {self.repo_total}），判定已到列表底部'
-                )
-            log.info(f'[滚动] 第{self.scroll_rounds}轮翻页位移正常，帧差 {diff:.2f}')
-        else:
-            log.warning('[滚动] 缺少有效网格区域，跳过位移校验')
-
-        # 翻页后从 (0,0) 重扫全页；点击同样交给逐格逻辑，避免重复点击同一格
-        self.current_row_idx = 0
+        self.current_row_idx = 1
         self.current_col_idx = 0
-        return self.round_success('滚动', wait=0.6)
-
-    def on_pause(self):
-        """暂停"""
-        super().on_pause()
-
-    def on_resume(self):
-        """恢复"""
-        super().on_resume()
-
-
-def __debug():
-    ctx = ZContext()
-    ctx.init()
-    ctx.run_context.start_running()
-    app = DriveDiskScanApp(ctx)
-    app.execute()
-
-
-if __name__ == '__main__':
-    __debug()
+        self._need_select_first = True
+        return self.round_success('滚动')

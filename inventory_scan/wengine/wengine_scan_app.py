@@ -26,6 +26,17 @@ class WengineScanApp(DriveDiskScanApp):
         self.op_name = '音擎扫描'
         self.parser = WengineParser()
 
+    def _should_stop_early(self) -> tuple[bool, str]:
+        """不扫描 B 级音擎：连续检测到 3 个 B 级音擎即提前结束扫描。"""
+        if self.ocr_worker is None:
+            return False, ''
+        wengines = self.ocr_worker.scanned_wengines
+        if len(wengines) >= 3 and all(
+            self.parser.is_b_rank(str(w.get('key', ''))) for w in wengines[-3:]
+        ):
+            return True, '连续检测到 B 级音擎'
+        return False, ''
+
     def _save_screenshot(self, row: int, col: int, screenshot: MatLike):
         """保存截图到缓存并提交OCR任务"""
         if self.screenshot_cache is None:
