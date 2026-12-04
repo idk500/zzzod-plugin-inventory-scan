@@ -201,16 +201,6 @@ class AgentScanOp(GridScanOp):
         canvas[y0:y0 + lvl_h, 0:lvl_2x.shape[1]] = lvl_2x
         return canvas
 
-    def is_guide_page(self, screen: MatLike) -> bool:
-        if screen is None:
-            return False
-        img = cv2_utils.crop_image_only(screen, self._area_rect('攻略-页签'))
-        try:
-            ocr_result = self.ctx.ocr.run_ocr(img)
-        except Exception:  # noqa: BLE001
-            return False
-        return bool(ocr_result and any('角色攻略' in t for t in ocr_result))
-
     def _has_top_marker(self, screen: MatLike) -> bool:
         img = cv2_utils.crop_image_only(screen, self._area_rect('攻略-顶部标签区'))
         try:
