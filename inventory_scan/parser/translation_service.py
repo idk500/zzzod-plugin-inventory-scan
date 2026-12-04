@@ -5,7 +5,7 @@ from typing import Dict, Optional, Tuple
 
 from one_dragon.utils.log_utils import log
 
-from ..plugin_workspace import plugin_wiki_dir
+from ..workspace import plugin_wiki_dir
 
 
 class TranslationService:

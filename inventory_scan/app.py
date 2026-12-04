@@ -27,21 +27,25 @@ from zzz_od.application.zzz_application import ZApplication
 from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 
 from . import const
-from .agent.agent_scan_app import AgentScanApp
 from .config import InventoryScanConfig
-from .drive_disk.drive_disk_scan_app import DriveDiskScanApp
 from .ocr_worker import OcrWorker
-from .plugin_workspace import (
+from .operations.agent_scan_op import AgentScanOp
+from .operations.drive_disk_scan_op import DriveDiskScanOp
+from .operations.warehouse_nav import (
+    click_warehouse_tab,
+    goto_drive_warehouse,
+    ocr_repo_total,
+    read_top_title,
+)
+from .operations.wengine_scan_op import WengineScanOp
+from .screenshot_cache import ScreenshotCache
+from .workspace import (
     AGENT_GUIDE_SCREEN_NAME,
     exports_dir,
     is_stop_requested,
     screenshots_dir,
     sleep_interruptible,
 )
-from .repo_total import ocr_repo_total
-from .screenshot_cache import ScreenshotCache
-from .warehouse_nav import click_warehouse_tab, goto_drive_warehouse, read_top_title
-from .wengine.wengine_scan_app import WengineScanApp
 
 if TYPE_CHECKING:
     from zzz_od.context.zzz_context import ZContext
@@ -71,9 +75,7 @@ class InventoryScanApp(ZApplication):
         self._scan_agent: bool = self.config.scan_agent
 
         self.screenshots_dir: str = str(screenshots_dir(self.ctx))
-        self.screenshot_cache = ScreenshotCache(
-            save_dir=self.screenshots_dir, save_to_disk=True
-        )
+        self.screenshot_cache = ScreenshotCache(save_dir=self.screenshots_dir)
 
         self.ocr_worker = OcrWorker(ctx)
         # 音擎 / 代理人导航的逃逸只做一次标记
@@ -82,16 +84,16 @@ class InventoryScanApp(ZApplication):
         # 扫描前 OCR 到的游戏内驱动盘总数(用于导出审计) None 表示没读到
         self._disc_game_total: int | None = None
 
-        self.drive_disk_scanner = DriveDiskScanApp(
+        self.drive_disk_scanner = DriveDiskScanOp(
             ctx,
             screenshot_cache=self.screenshot_cache,
             ocr_worker=self.ocr_worker,
             only_max_level=self.config.only_max_level_drive_disk,
         )
-        self.wengine_scanner = WengineScanApp(
+        self.wengine_scanner = WengineScanOp(
             ctx, screenshot_cache=self.screenshot_cache, ocr_worker=self.ocr_worker
         )
-        self.agent_scanner = AgentScanApp(
+        self.agent_scanner = AgentScanOp(
             ctx, screenshot_cache=self.screenshot_cache, ocr_worker=self.ocr_worker
         )
 
@@ -125,8 +127,6 @@ class InventoryScanApp(ZApplication):
         self.screenshot_cache.reset_all()
         self.ocr_worker.reset()
         self.ocr_worker.start()
-        self.drive_disk_scanner.screenshots_dir = self.screenshots_dir
-        self.wengine_scanner.screenshots_dir = self.screenshots_dir
         self._warn_window_aspect()
         return self.round_success('截图文件夹已准备，OCR工作线程已启动')
 
@@ -178,7 +178,7 @@ class InventoryScanApp(ZApplication):
             log.debug("已跳过驱动盘扫描")
             return self.round_success('驱动盘已跳过')
         log.debug("开始扫描驱动盘...")
-        self._disc_game_total = self._ocr_disc_total()
+        self._disc_game_total = ocr_repo_total(self, label='驱动盘')
         result = self.drive_disk_scanner.execute()
         if result.success:
             log.debug("驱动盘扫描完成")
@@ -248,10 +248,6 @@ class InventoryScanApp(ZApplication):
                      f'已存到 {export_path}（部分数据，可导入分析器但可能不全）')
         except Exception as e:  # noqa: BLE001
             log.warning(f'中断导出失败(不影响主流程): {e}')
-
-    def _ocr_disc_total(self) -> int | None:
-        """OCR 驱动盘仓库页标题「驱动仓库 [ x / y ]」取 x 读不到返回 None"""
-        return ocr_repo_total(self, label='驱动盘')
 
     @node_from(from_name='扫描驱动盘')
     @operation_node(name='导航到音擎界面', node_max_retry_times=5)
@@ -404,14 +400,12 @@ class InventoryScanApp(ZApplication):
     @node_from(from_name='导航到代理人界面')
     @operation_node(name='扫描角色')
     def scan_agents(self) -> OperationRoundResult:
-        """扫描角色（期间暂停后台 OCR，避免与角色扫描内联 OCR 并发）"""
+        """扫描角色（点击采样与后台 OCR 并行执行）"""
         if not self._scan_agent:
             log.debug("已跳过角色扫描")
             return self.round_success('角色已跳过')
-        self.ocr_worker.pause()
         log.debug("开始扫描角色...")
         result = self.agent_scanner.execute()
-        self.ocr_worker.resume()
         if result.success:
             log.debug("角色扫描完成")
             return self.round_success('角色扫描完成')
@@ -429,6 +423,8 @@ class InventoryScanApp(ZApplication):
         log.info('等待后台 OCR 处理完成...')
         completed = self.ocr_worker.wait_complete()
         self.ocr_worker.stop()
+        if completed and not is_stop_requested(self.ctx):
+            self.ocr_worker.finalize_up_agents()
         self.screenshot_cache.reset_all()
         if not completed or is_stop_requested(self.ctx):
             return self.round_fail('人工结束')

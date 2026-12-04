@@ -16,7 +16,7 @@ from cv2.typing import MatLike
 from one_dragon.utils import cv2_utils
 from one_dragon.utils.log_utils import log
 
-from ..plugin_workspace import icon_crops_dir, plugin_wiki_dir
+from ..workspace import icon_crops_dir, plugin_wiki_dir
 
 
 class AgentIconMatcher:

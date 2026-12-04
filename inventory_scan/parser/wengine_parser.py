@@ -9,7 +9,7 @@ from cv2.typing import MatLike
 
 from one_dragon.utils.log_utils import log
 
-from ..plugin_workspace import errors_dir
+from ..workspace import errors_dir
 
 
 class WengineParser:
@@ -17,11 +17,10 @@ class WengineParser:
 
     def __init__(self):
         self.wengine_counter = 0
-        from ..translation import TranslationService
+        from .agent_icon_matcher import AgentIconMatcher
+        from .translation_service import TranslationService
+
         self.translation_service = TranslationService()
-        from ..utils.agent_icon_matcher import (
-            AgentIconMatcher,
-        )
         self.icon_matcher = AgentIconMatcher()
         # 异常数据保存目录
         self.error_dir = str(errors_dir())
