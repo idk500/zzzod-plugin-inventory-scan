@@ -1,4 +1,4 @@
-"""代理人攻略页扫描操作：整页点击落盘 JPG + 后台并行 OCR + 拖拽翻页。"""
+"""代理人攻略页扫描操作（复用 GridScanOp 状态机，整页点击 + 拖拽翻页 + 并行 OCR）。"""
 
 from __future__ import annotations
 
@@ -7,40 +7,33 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 from cv2.typing import MatLike
-from one_dragon.base.controller.drag_timing import DragTiming
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
-from one_dragon.base.operation.operation_node import operation_node
-from one_dragon.base.operation.operation_round_result import OperationRoundResult
 from one_dragon.utils import cv2_utils
 from one_dragon.utils.log_utils import log
 from zzz_od.context.zzz_context import ZContext
-from zzz_od.operation.zzz_operation import ZOperation
 
 from ..parser.agent_parser import AgentParser
+from ..screenshot_cache import ScreenshotCache
 from ..workspace import (
     AGENT_GUIDE_SCREEN_NAME,
     is_stop_requested,
     sleep_interruptible,
 )
+from .grid_scan_op import GridScanOp
 
 if TYPE_CHECKING:
     from ..ocr_worker import OcrWorker
-    from ..screenshot_cache import ScreenshotCache
-
-# 代理人攻略页网格参数（列数固定 3 列，坐标全部由 screen_info「攻略-网格区」派生）
-GRID_COLS = 3
-LEVEL_DY = (42, 92)
-LEVEL_DX = (4, 82)
-
-MAX_TOP_DRAGS = 8
-MAX_PAGES = 30
-MAX_CONSECUTIVE_UNOWNED = 9
-DRAG_THRESHOLD_COMPENSATION = 10
-PAGE_DRAG_TIMING = DragTiming(press_wait=0.08, move_duration=0.8, release_wait=0.25)
 
 
-class AgentScanOp(ZOperation):
+class AgentScanOp(GridScanOp):
+    """代理人攻略页扫描操作：复用 GridScanOp，支持 UP 行补漏与未获得区提前终止。"""
+
+    GRID_COLS: int = 3
+    LEVEL_DY: tuple[int, int] = (42, 92)
+    LEVEL_DX: tuple[int, int] = (4, 82)
+    MAX_TOP_DRAGS: int = 8
+    MAX_CONSECUTIVE_UNOWNED: int = 9
 
     def __init__(
         self,
@@ -48,162 +41,122 @@ class AgentScanOp(ZOperation):
         screenshot_cache: ScreenshotCache | None = None,
         ocr_worker: OcrWorker | None = None,
     ) -> None:
-        ZOperation.__init__(
-            self,
+        super().__init__(
             ctx=ctx,
             op_name='角色扫描',
+            cache_type='agent',
+            screenshot_cache=screenshot_cache,
+            ocr_worker=ocr_worker,
+            click_wait=0.18,
         )
-        self.screenshot_cache: ScreenshotCache | None = screenshot_cache
-        self.ocr_worker: OcrWorker | None = ocr_worker
         self.parser = AgentParser()
+        self._has_up_row_on_first_page: bool = False
 
-        self.click_wait: float = 0.18
-        self.drag_settle: float = 0.35
+    def _area_rect(self, area_name: str) -> Rect:
+        return self.ctx.screen_loader.get_area(AGENT_GUIDE_SCREEN_NAME, area_name).rect
 
-    @operation_node(name='扫描代理人', is_start_node=True)
-    def scan_agents(self) -> OperationRoundResult:
-        ctrl = self.ctx.controller
-
-        # 回顶探测需主线程 OCR，期间暂停后台 OcrWorker 避免并发调用
-        if self.ocr_worker is not None:
-            self.ocr_worker.pause()
-        located = self._goto_list_top()
-        if self.ocr_worker is not None:
-            self.ocr_worker.resume()
-
-        if is_stop_requested(self.ctx):
-            return self.round_fail('人工结束')
-        if located is None:
-            return self.round_fail('无法定位代理人列表')
-        _first_row_y, up_row_y = located
-
-        clicked_cells = 0
-        stop_by_unowned = False
-
-        for page in range(MAX_PAGES):
-            if is_stop_requested(self.ctx):
-                return self.round_fail('人工结束')
-
-            ok, screen = ctrl.screenshot()
-            if not ok or screen is None:
-                break
-
-            centers = self._detect_row_centers(screen)
-            if not centers:
-                break
-
-            # 第 1 页若有 UP 行则单独以 is_up_row=True 提交补漏；
-            # 后续页因拖拽把上一页最后一行拖到第 1 行，跳过 centers[0] 避免重复点击
-            if page == 0:
-                if up_row_y is not None and len(centers) > 1:
-                    clicked_cells += self._capture_row(centers[0], is_up_row=True)
-                    if is_stop_requested(self.ctx):
-                        return self.round_fail('人工结束')
-                    scan_centers = centers[1:]
-                else:
-                    scan_centers = centers
-            else:
-                if len(centers) <= 1:
-                    break
-                scan_centers = centers[1:]
-
-            for cy in scan_centers:
-                if is_stop_requested(self.ctx):
-                    return self.round_fail('人工结束')
-                if self._reached_unowned_section():
-                    stop_by_unowned = True
-                    break
-                clicked_cells += self._capture_row(cy, is_up_row=False)
-                if is_stop_requested(self.ctx):
-                    return self.round_fail('人工结束')
-                if self._reached_unowned_section():
-                    stop_by_unowned = True
-                    break
-
-            if stop_by_unowned:
-                log.info('[角色扫描] 后台 OCR 连续检测到未获得角色，提前结束扫描')
-                break
-
-            if len(centers) < 2:
-                break
-            grid_rect = self._area_rect('攻略-网格区')
-            drag_x = grid_rect.center.x
-            drag_start = Point(drag_x, centers[-1])
-            drag_end = Point(
-                drag_x, max(grid_rect.y1, centers[0] - DRAG_THRESHOLD_COMPENSATION)
-            )
-            ok_before, before = ctrl.screenshot()
-            ctrl.drag_to(end=drag_end, start=drag_start, timing=PAGE_DRAG_TIMING)
-            if not sleep_interruptible(self.ctx, self.drag_settle):
-                return self.round_fail('人工结束')
-
-            ok_after, after = ctrl.screenshot()
-            if (
-                ok_before
-                and ok_after
-                and before is not None
-                and after is not None
-                and self._grid_similar(before, after)
-            ):
-                log.info('[角色扫描] 拖拽后网格未移动，已到达列表底部')
-                break
-
-        log.info(f'[角色扫描] 点击采样完成，共采集 {clicked_cells} 格')
-        return self.round_success('扫描完成')
-
-    def _reached_unowned_section(self) -> bool:
-        return (
-            self.ocr_worker is not None
-            and self.ocr_worker.consecutive_unowned >= MAX_CONSECUTIVE_UNOWNED
-        )
+    def _grid_region_rect(self) -> Rect:
+        return self._area_rect('攻略-网格区')
 
     def _grid_columns(self) -> tuple[list[int], int]:
-        """按 screen_info「攻略-网格区」均分 3 列，返回 (各列左边界列表, 单列宽度)。"""
-        grid_rect = self._area_rect('攻略-网格区')
-        col_width = grid_rect.width // GRID_COLS
-        return [grid_rect.x1 + i * col_width for i in range(GRID_COLS)], col_width
+        grid_rect = self._grid_region_rect()
+        col_width = grid_rect.width // self.GRID_COLS
+        return [grid_rect.x1 + i * col_width for i in range(self.GRID_COLS)], col_width
 
-    def _capture_row(self, row_y: int, is_up_row: bool) -> int:
+    def _prepare_before_scan(self) -> str | None:
+        """确保列表处于顶部（已在顶部直接返回，否则向下拖拽拉回顶部）。"""
+        self._has_up_row_on_first_page = False
+        if self.ocr_worker is not None:
+            self.ocr_worker.pause()
+        try:
+            return self._drag_to_list_top()
+        finally:
+            if self.ocr_worker is not None:
+                self.ocr_worker.resume()
+
+    def _drag_to_list_top(self) -> str | None:
         ctrl = self.ctx.controller
-        col_lefts, col_width = self._grid_columns()
-        count = 0
-        for col_idx, left in enumerate(col_lefts):
-            if is_stop_requested(self.ctx) or self._reached_unowned_section():
-                break
-            ctrl.click(Point(left + col_width // 2, row_y))
-            if not sleep_interruptible(self.ctx, self.click_wait):
-                break
+        grid_rect = self._grid_region_rect()
+        drag_x = grid_rect.center.x
+        drag_start = Point(drag_x, grid_rect.y1 + int(grid_rect.height * 0.2))
+        drag_end = Point(drag_x, grid_rect.y1 + int(grid_rect.height * 0.85))
 
+        prev: MatLike | None = None
+        for _ in range(self.MAX_TOP_DRAGS + 1):
+            if is_stop_requested(self.ctx):
+                return '人工结束'
             ok, screen = ctrl.screenshot()
             if not ok or screen is None:
                 continue
+            if self._has_top_marker(screen):
+                centers = self._detect_row_centers(screen)
+                if not centers:
+                    return '无法定位代理人列表'
+                self._has_up_row_on_first_page = (
+                    self._has_up_block(screen) and len(centers) > 1
+                )
+                return None
 
-            composite = self._compose_agent_crop(screen, col_idx, row_y)
-            if self.screenshot_cache is not None:
-                spill = (
-                    self.ocr_worker is not None and self.ocr_worker.should_spill_to_disk
-                )
-                _index, dup, payload = self.screenshot_cache.save_unique(
-                    'agent', composite, spill_to_disk=spill
-                )
-                if dup:
-                    continue
-                if self.ocr_worker is not None:
-                    self.ocr_worker.submit(
-                        'agent_guide',
-                        payload,
-                        self.parser,
-                        meta={'is_up_row': is_up_row},
-                    )
-            elif self.ocr_worker is not None:
+            if prev is not None and self._grid_similar(prev, screen):
+                break
+            prev = screen
+
+            ctrl.drag_to(end=drag_end, start=drag_start, timing=self.PAGE_DRAG_TIMING)
+            if not sleep_interruptible(self.ctx, 0.35):
+                return '人工结束'
+        return '无法定位代理人列表'
+
+    def _detect_grid_rows(self, screen: MatLike) -> list[list[Point]]:
+        centers = self._detect_row_centers(screen)
+        if not centers:
+            return []
+        col_lefts, col_width = self._grid_columns()
+        return [
+            [Point(left + col_width // 2, cy) for left in col_lefts]
+            for cy in centers
+        ]
+
+    def _on_cell_captured(
+        self, row_idx: int, col_idx: int, screen: MatLike
+    ) -> None:
+        if row_idx >= len(self.grid_rows) or not self.grid_rows[row_idx]:
+            return
+        row_y = int(self.grid_rows[row_idx][0].y)
+        is_up_row = (
+            self._scroll_rounds == 0
+            and self._has_up_row_on_first_page
+            and row_idx == 0
+        )
+        composite = self._compose_agent_crop(screen, col_idx, row_y)
+        if self.screenshot_cache is not None:
+            spill = self.ocr_worker is not None and self.ocr_worker.should_spill_to_disk
+            _index, dup, payload = self.screenshot_cache.save_unique(
+                self.cache_type, composite, spill_to_disk=spill
+            )
+            if dup:
+                return
+            if self.ocr_worker is not None:
                 self.ocr_worker.submit(
                     'agent_guide',
-                    composite,
+                    payload,
                     self.parser,
                     meta={'is_up_row': is_up_row},
                 )
-            count += 1
-        return count
+        elif self.ocr_worker is not None:
+            self.ocr_worker.submit(
+                'agent_guide',
+                composite,
+                self.parser,
+                meta={'is_up_row': is_up_row},
+            )
+
+    def _should_stop_early(self) -> tuple[bool, str]:
+        if (
+            self.ocr_worker is not None
+            and self.ocr_worker.consecutive_unowned >= self.MAX_CONSECUTIVE_UNOWNED
+        ):
+            return True, '后台 OCR 连续检测到未获得角色'
+        return False, ''
 
     def _compose_agent_crop(
         self, screen: MatLike, col_idx: int, row_y: int
@@ -218,10 +171,10 @@ class AgentScanOp(ZOperation):
         left = col_lefts[col_idx]
         h_img, w_img = screen.shape[0], screen.shape[1]
         lvl_rect = Rect(
-            max(0, left + LEVEL_DX[0]),
-            max(0, row_y + LEVEL_DY[0]),
-            min(w_img, left + LEVEL_DX[1]),
-            min(h_img, row_y + LEVEL_DY[1]),
+            max(0, left + self.LEVEL_DX[0]),
+            max(0, row_y + self.LEVEL_DY[0]),
+            min(w_img, left + self.LEVEL_DX[1]),
+            min(h_img, row_y + self.LEVEL_DY[1]),
         )
         lvl_crop = cv2_utils.crop_image_only(screen, lvl_rect)
         lvl_2x = (
@@ -247,42 +200,6 @@ class AgentScanOp(ZOperation):
         y0 = name_h + owned_h
         canvas[y0:y0 + lvl_h, 0:lvl_2x.shape[1]] = lvl_2x
         return canvas
-
-    def _goto_list_top(self) -> tuple[int, int | None] | None:
-        """确保列表处于顶部（已在顶部直接返回，否则向下拖拽拉回顶部）。"""
-        ctrl = self.ctx.controller
-        grid_rect = self._area_rect('攻略-网格区')
-        drag_x = grid_rect.center.x
-        drag_start = Point(drag_x, grid_rect.y1 + int(grid_rect.height * 0.2))
-        drag_end = Point(drag_x, grid_rect.y1 + int(grid_rect.height * 0.85))
-
-        prev: MatLike | None = None
-        for _ in range(MAX_TOP_DRAGS + 1):
-            if is_stop_requested(self.ctx):
-                return None
-            ok, screen = ctrl.screenshot()
-            if not ok or screen is None:
-                continue
-            if self._has_top_marker(screen):
-                centers = self._detect_row_centers(screen)
-                if not centers:
-                    return None
-                has_up = self._has_up_block(screen) and len(centers) > 1
-                up_row_y = centers[0] if has_up else None
-                owned_row_y = centers[1] if has_up else centers[0]
-                return owned_row_y, up_row_y
-
-            if prev is not None and self._grid_similar(prev, screen):
-                break
-            prev = screen
-
-            ctrl.drag_to(end=drag_end, start=drag_start, timing=PAGE_DRAG_TIMING)
-            if not sleep_interruptible(self.ctx, self.drag_settle):
-                return None
-        return None
-
-    def _area_rect(self, area_name: str) -> Rect:
-        return self.ctx.screen_loader.get_area(AGENT_GUIDE_SCREEN_NAME, area_name).rect
 
     def is_guide_page(self, screen: MatLike) -> bool:
         if screen is None:
@@ -311,20 +228,15 @@ class AgentScanOp(ZOperation):
         return bool(ocr_result and any('独家频段' in t for t in ocr_result))
 
     def _grid_similar(self, a: MatLike, b: MatLike) -> bool:
-        try:
-            grid_rect = self._area_rect('攻略-网格区')
-            ca = cv2_utils.crop_image_only(a, grid_rect)
-            cb = cv2_utils.crop_image_only(b, grid_rect)
-            if ca.shape != cb.shape:
-                return False
-            diff = np.abs(ca.astype(np.int16) - cb.astype(np.int16)).mean()
-            return bool(diff < 2.5)
-        except Exception:  # noqa: BLE001
+        sig_a = self._region_signature(a)
+        sig_b = self._region_signature(b)
+        if sig_a is None or sig_b is None or sig_a.shape != sig_b.shape:
             return False
+        return bool(np.abs(sig_a.astype(np.int16) - sig_b.astype(np.int16)).mean() < 2.5)
 
     def _detect_row_centers(self, screen: MatLike) -> list[int]:
         try:
-            grid_rect = self._area_rect('攻略-网格区')
+            grid_rect = self._grid_region_rect()
             region = cv2_utils.crop_image_only(screen, grid_rect)
             gray = cv2.cvtColor(region, cv2.COLOR_RGB2GRAY).astype(np.float32)
             prof = gray.mean(axis=1)
