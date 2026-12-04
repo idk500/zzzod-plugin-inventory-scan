@@ -18,14 +18,8 @@ class TranslationService:
         # “自带的默认字典”和“下载更新的字典”是同一个文件路径，只是我们预置了一份初始内容。
         self.translation_dict: Optional[Dict] = None
 
-        # 特殊名称映射（繁简转换等）
-        # 翻译表未收录的新角色：中文名直接映射到分析器使用的角色 code。
-        # 表数据 last_updated 2026-02-05，3.x 新角色不在其中（蕾米埃尔/佩洛伊斯等），
-        # 缺映射时模糊匹配会把它们错配到字符相近的旧角色（实测：蕾米埃尔→Koleda）。
-        self.name_to_code_override = {
-            '蕾米埃尔': 'Remielle',
-            '佩洛伊斯': 'Pyrois',
-        }
+        # 翻译表尚未收录的临时新角色覆写
+        self.name_to_code_override: dict[str, str] = {}
 
         self.special_name_mapping = {
             '賽斯': '赛斯',  # 繁体 -> 简体
