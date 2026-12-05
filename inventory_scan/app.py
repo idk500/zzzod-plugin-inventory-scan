@@ -221,8 +221,6 @@ class InventoryScanApp(ZApplication):
         log.info('等待后台 OCR 处理完成...')
         completed = self.ocr_worker.wait_complete()
         self.ocr_worker.stop()
-        if completed and not is_stop_requested(self.ctx):
-            self.ocr_worker.finalize_up_agents()
         self.screenshot_cache.reset_all()
         if not completed or is_stop_requested(self.ctx):
             return self.round_fail('人工结束')

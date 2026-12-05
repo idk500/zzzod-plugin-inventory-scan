@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import queue
-import re
 import threading
 import time
 from typing import Any
@@ -10,43 +9,10 @@ import cv2
 from cv2.typing import MatLike
 from one_dragon.utils.log_utils import log
 
-from .workspace import AGENT_GUIDE_SCREEN_NAME, is_stop_requested
+from .workspace import is_stop_requested
 
 # 后台队列内存上限（64 MiB）：低于此值直接走内存免写盘，超出后自动溢写临时 JPG
 MAX_MEMORY_QUEUE_BYTES = 64 * 1024 * 1024
-
-
-def parse_agent_level_from_ocr(ocr_result: dict[str, Any] | None) -> int:
-    """从放大后的卡片等级区 OCR 结果中提取 1~60 的角色等级，识别失败兜底 60。"""
-    if not ocr_result:
-        return 60
-    texts = list(ocr_result.keys())
-    # 1. 优先匹配带 Lv / 等级 前缀的文本，避免把 Lv 误读成 1 拼成 160
-    for text in texts:
-        cleaned = (
-            text.replace('O', '0')
-            .replace('o', '0')
-            .replace('Q', '0')
-            .replace('q', '0')
-        )
-        m = re.search(r'(?:Lv\.?|LV\.?|等级)\s*(\d{1,2})', cleaned)
-        if m:
-            val = int(m.group(1))
-            if 1 <= val <= 60:
-                return val
-    # 2. 兜底匹配 1~2 位数字（支持 1~9 级单数字，严格限制 1~60）
-    for text in texts:
-        cleaned = (
-            text.replace('O', '0')
-            .replace('o', '0')
-            .replace('Q', '0')
-            .replace('q', '0')
-        )
-        for m in re.finditer(r'\b(\d{1,2})\b', cleaned):
-            val = int(m.group(1))
-            if 1 <= val <= 60:
-                return val
-    return 60
 
 
 class OcrWorker:
@@ -64,9 +30,8 @@ class OcrWorker:
         self.scanned_agents: list[dict] = []
 
         self._seen_agent_keys: set[str] = set()
-        self._up_agent_keys: list[str] = []
         self._agent_counter: int = 0
-        self.consecutive_unowned: int = 0
+        self.agent_reached_unowned: bool = False
 
         self._processed_count: int = 0
         self._error_count: int = 0
@@ -119,16 +84,6 @@ class OcrWorker:
         )
         return True
 
-    def finalize_up_agents(self) -> None:
-        """将 UP 行暂存但未在已拥有区出现的角色按 60 级补漏入库。"""
-        added = 0
-        for key in self._up_agent_keys:
-            if key not in self._seen_agent_keys:
-                self._append_agent(key, 60)
-                added += 1
-        if self._up_agent_keys:
-            log.info(f'[OCR] UP 行角色补漏完成: 新增 {added} 个')
-
     def stop(self) -> None:
         """立即停止工作线程。"""
         self.resume()
@@ -162,9 +117,8 @@ class OcrWorker:
         self.scanned_wengines.clear()
         self.scanned_agents.clear()
         self._seen_agent_keys.clear()
-        self._up_agent_keys.clear()
         self._agent_counter = 0
-        self.consecutive_unowned = 0
+        self.agent_reached_unowned = False
         self._processed_count = 0
         self._error_count = 0
         with self._bytes_lock:
@@ -194,61 +148,6 @@ class OcrWorker:
             }
         )
 
-    def _process_agent_guide(
-        self, screenshot: MatLike, parser: Any, meta: dict[str, Any]
-    ) -> None:
-        """按 screen_info 区域高度切分角色攻略页三区拼接图并解析。"""
-        name_rect = self.ctx.screen_loader.get_area(
-            AGENT_GUIDE_SCREEN_NAME, '攻略-角色名'
-        ).rect
-        owned_rect = self.ctx.screen_loader.get_area(
-            AGENT_GUIDE_SCREEN_NAME, '攻略-特训方案'
-        ).rect
-        y1 = name_rect.height
-        y2 = y1 + owned_rect.height
-        name_img = screenshot[0:y1, 0:name_rect.width]
-        owned_img = screenshot[y1:y2, 0:owned_rect.width]
-        level_img = screenshot[y2:, :]
-
-        is_up_row = bool(meta.get('is_up_row', False))
-
-        owned_ocr = self.ctx.ocr.run_ocr(owned_img)
-        if not owned_ocr or not any('特训' in t for t in owned_ocr):
-            if not is_up_row:
-                self.consecutive_unowned += 1
-            return
-
-        if not is_up_row:
-            self.consecutive_unowned = 0
-
-        name_ocr = self.ctx.ocr.run_ocr(name_img)
-        if not name_ocr:
-            return
-        candidates = [
-            t for t in name_ocr if any('\u4e00' <= ch <= '\u9fff' for ch in t)
-        ]
-        if not candidates:
-            return
-        raw_name = max(candidates, key=len).strip()
-        key = parser.match_agent(raw_name)
-        if key is None:
-            log.warning(f'[OCR] 角色名 {raw_name!r} 未能匹配角色表，跳过')
-            return
-
-        if is_up_row:
-            if key not in self._up_agent_keys:
-                self._up_agent_keys.append(key)
-            return
-
-        if key in self._seen_agent_keys:
-            return
-
-        level_ocr = self.ctx.ocr.run_ocr(level_img)
-        level = parse_agent_level_from_ocr(level_ocr)
-        self._append_agent(key, level)
-        self._processed_count += 1
-        log.info(f'[OCR] 角色解析成功: {raw_name} => {key} (Lv{level})')
-
     def _load_image(self, screenshot_or_path: MatLike | str) -> MatLike | None:
         if isinstance(screenshot_or_path, str):
             bgr = cv2.imread(screenshot_or_path, cv2.IMREAD_COLOR)
@@ -268,7 +167,7 @@ class OcrWorker:
                     continue
 
                 task = self._queue.get(timeout=0.1)
-                task_type, screenshot_or_path, parser, meta, nbytes = task
+                task_type, screenshot_or_path, parser, _meta, nbytes = task
 
                 try:
                     if is_stop_requested(self.ctx):
@@ -279,8 +178,15 @@ class OcrWorker:
                         self._error_count += 1
                         continue
 
-                    if task_type == 'agent_guide':
-                        self._process_agent_guide(screenshot, parser, meta)
+                    if task_type == 'agent_page':
+                        agents, reached_unowned = parser.parse_guide_page(
+                            self.ctx, screenshot, self._seen_agent_keys
+                        )
+                        if reached_unowned:
+                            self.agent_reached_unowned = True
+                        for key, level in agents:
+                            self._append_agent(key, level)
+                            self._processed_count += 1
                         continue
 
                     ocr_result = self.ctx.ocr.run_ocr(screenshot)
