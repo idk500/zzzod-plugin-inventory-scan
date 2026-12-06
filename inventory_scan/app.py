@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import time
 import webbrowser
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
@@ -28,6 +29,7 @@ from . import const
 from .config import InventoryScanConfig
 from .ocr_worker import OcrWorker
 from .operations.agent_scan_op import AgentScanOp
+from .operations.box_scan_op import BoxScanOp
 from .operations.drive_disk_scan_op import DriveDiskScanOp
 from .operations.wengine_scan_op import WengineScanOp
 from .screenshot_cache import ScreenshotCache
@@ -73,6 +75,7 @@ class InventoryScanApp(ZApplication):
         )
         self.ocr_worker: OcrWorker = OcrWorker(ctx)
         self._disc_game_total: int | None = None
+        self.box_scanner: BoxScanOp | None = None
 
         self.drive_disk_scanner: DriveDiskScanOp = DriveDiskScanOp(
             ctx,
@@ -96,6 +99,10 @@ class InventoryScanApp(ZApplication):
         try:
             if result is not None and result.success:
                 return
+            if self.config.scan_box:
+                if self.box_scanner and self.box_scanner.characters:
+                    self._export_box()
+                return
             self.ocr_worker.stop()
             self._export_partial_on_abort()
         finally:
@@ -103,12 +110,15 @@ class InventoryScanApp(ZApplication):
 
     @operation_node(name='开始前返回', is_start_node=True)
     def back_at_first(self) -> OperationRoundResult:
+        self.box_scanner = None
         op = BackToNormalWorld(self.ctx)
         return self.round_by_op_result(op.execute())
 
     @node_from(from_name='开始前返回')
     @operation_node(name='准备扫描')
     def prepare_scan(self) -> OperationRoundResult:
+        if self.config.scan_box:
+            return self.round_success()
         if self.screenshots_dir.exists():
             try:
                 shutil.rmtree(self.screenshots_dir)
@@ -127,7 +137,7 @@ class InventoryScanApp(ZApplication):
     @node_from(from_name='准备扫描')
     @operation_node(name='前往驱动仓库', node_max_retry_times=10)
     def goto_drive_disk_screen(self) -> OperationRoundResult:
-        if not self.config.scan_drive_disk:
+        if self.config.scan_box or not self.config.scan_drive_disk:
             return self.round_success(self.STATUS_SKIP)
         return self.round_by_goto_screen(screen_name='仓库-驱动仓库')
 
@@ -147,7 +157,7 @@ class InventoryScanApp(ZApplication):
     @node_from(from_name='扫描驱动盘')
     @operation_node(name='前往音擎仓库', node_max_retry_times=10)
     def goto_wengine_screen(self) -> OperationRoundResult:
-        if not self.config.scan_wengine:
+        if self.config.scan_box or not self.config.scan_wengine:
             return self.round_success(self.STATUS_SKIP)
         # 仓库-驱动仓库在主仓未配置直达音擎页签的路由，直接点顶部页签切换
         if self.check_and_update_current_screen() == '仓库-驱动仓库':
@@ -169,7 +179,7 @@ class InventoryScanApp(ZApplication):
     @node_from(from_name='扫描音擎')
     @operation_node(name='前往菜单', node_max_retry_times=10)
     def goto_menu_for_agent(self) -> OperationRoundResult:
-        if not self.config.scan_agent:
+        if not (self.config.scan_box or self.config.scan_agent):
             return self.round_success(self.STATUS_SKIP)
         # 本流程固定从菜单进入仓库，点通用返回即可退回菜单
         if self.check_and_update_current_screen() in ('仓库-驱动仓库', '仓库-音擎仓库'):
@@ -190,6 +200,8 @@ class InventoryScanApp(ZApplication):
     @node_from(from_name='点击菜单代理人')
     @operation_node(name='进入代理人攻略页', node_max_retry_times=10)
     def enter_agent_guide(self) -> OperationRoundResult:
+        if self.config.scan_box:
+            return self.round_success()
         if self.round_by_find_area(
             self.last_screenshot, AGENT_GUIDE_SCREEN_NAME, '攻略-页签'
         ).is_success:
@@ -207,6 +219,9 @@ class InventoryScanApp(ZApplication):
     @node_from(from_name='进入代理人攻略页')
     @operation_node(name='扫描角色')
     def scan_agents(self) -> OperationRoundResult:
+        if self.config.scan_box:
+            self.box_scanner = BoxScanOp(self.ctx)
+            return self.round_by_op_result(self.box_scanner.execute())
         self.ocr_worker.resume()
         result = self.agent_scanner.execute()
         self.ocr_worker.pause()
@@ -218,6 +233,8 @@ class InventoryScanApp(ZApplication):
     @node_from(from_name='扫描角色')
     @operation_node(name='等待OCR完成')
     def wait_ocr_complete(self) -> OperationRoundResult:
+        if self.config.scan_box:
+            return self.round_success()
         log.info('等待后台 OCR 处理完成...')
         completed = self.ocr_worker.wait_complete()
         self.ocr_worker.stop()
@@ -229,6 +246,10 @@ class InventoryScanApp(ZApplication):
     @node_from(from_name='等待OCR完成')
     @operation_node(name='导出完整数据')
     def export_all_data(self) -> OperationRoundResult:
+        if self.config.scan_box:
+            if self._export_box():
+                return self.round_success('配队 Box 已导出')
+            return self.round_fail('配队 Box 导出失败')
         try:
             deduped_discs = self._dedupe_discs(self.ocr_worker.scanned_discs)
             discs, wengines = self._filter_export_items(
@@ -276,6 +297,31 @@ class InventoryScanApp(ZApplication):
         except Exception as e:  # noqa: BLE001
             log.error(f'导出完整数据失败: {e}')
             return self.round_fail(f'导出失败: {e}')
+
+    def _export_box(self) -> bool:
+        scanner = self.box_scanner
+        if scanner is None or not scanner.characters:
+            return False
+        now = datetime.now(timezone.utc)
+        label = 'box' if scanner.roster_complete else 'box_partial'
+        try:
+            path = exports_dir(self.ctx) / f'{label}_{now:%Y%m%dT%H%M%S_%fZ}.json'
+            temp = path.with_suffix('.tmp')
+            payload = {
+                'format': 'ZZZ-Box',
+                'schemaVersion': 1,
+                'scannedAt': now.isoformat(),
+                'instanceIndex': self.ctx.current_instance_idx,
+                'rosterComplete': scanner.roster_complete,
+                'characters': scanner.characters,
+            }
+            temp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+            temp.replace(path)
+        except OSError as exc:
+            log.error('配队 Box 导出失败: %s', exc)
+            return False
+        log.info('已导出配队 Box（%d 位）: %s', len(scanner.characters), path)
+        return True
 
     def _read_disc_total(self) -> int | None:
         """从顶部标题「驱动仓库 [ x / y ]」读取已拥有数量 x，读不到返回 None。"""

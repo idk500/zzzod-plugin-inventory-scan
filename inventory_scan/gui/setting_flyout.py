@@ -12,6 +12,14 @@ class InventoryScanSettingFlyout(AppSettingFlyout):
     """仓库扫描器悬浮设置卡片。"""
 
     def _setup_ui(self, layout: QVBoxLayout) -> None:
+        self.scan_box_opt = SwitchSettingCard(
+            icon='',
+            title='只导出配队 Box',
+            content='逐个读取已拥有代理人的等级、影画、潜能和已装备音擎，导出本地 JSON',
+            margins=self.card_margins,
+        )
+        layout.addWidget(self.scan_box_opt)
+
         self.scan_drive_disk_opt = SwitchSettingCard(
             icon='',
             title='扫描驱动盘',
@@ -55,6 +63,7 @@ class InventoryScanSettingFlyout(AppSettingFlyout):
             instance_idx=self.ctx.current_instance_idx,
             group_id=self.group_id,
         )
+        self.scan_box_opt.init_with_adapter(get_prop_adapter(config, 'scan_box'))
         self.scan_drive_disk_opt.init_with_adapter(
             get_prop_adapter(config, 'scan_drive_disk')
         )
