@@ -14,6 +14,14 @@ class InventoryScanConfig(ApplicationConfig):
         )
 
     @property
+    def scan_box(self) -> bool:
+        return self.get('scan_box', False)
+
+    @scan_box.setter
+    def scan_box(self, new_value: bool) -> None:
+        self.update('scan_box', new_value)
+
+    @property
     def scan_drive_disk(self) -> bool:
         """是否扫描驱动盘"""
         return self.get('scan_drive_disk', True)
